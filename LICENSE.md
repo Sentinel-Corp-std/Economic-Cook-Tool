@@ -1,6 +1,6 @@
-Required Notice: Copyright (c) 2026 Ayn Studio (https://github.com/Ayn-Studio)
+Required Notice: Copyright (c) 2026 Sentinel Corp (https://github.com/Sentinel-Corp-std)
 
-Licensor Line of Business: Economic Cook Tool, outil de cuisson ciblée des maps pour nanos world (https://github.com/Ayn-Studio/Economic-Cook-Tool)
+Licensor Line of Business: Economic Cook Tool, outil de cuisson ciblée des maps pour nanos world (https://github.com/Sentinel-Corp-std/Economic-Cook-Tool)
 
 # PolyForm Shield License 1.0.0
 
