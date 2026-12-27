@@ -4,21 +4,26 @@
   python cuisson_map.py cuire    --config cfg.json     (analyse + cuisson + assemblage + rapport)
   python cuisson_map.py lua      --config cfg.json     (relevé des clés pack::Asset seulement, sans Unreal)
   python cuisson_map.py assembler --config cfg.json    (refait pack + Assets.toml + rapport depuis le travail déjà cuit, sans Unreal)
-  python cuisson_map.py nettoyer --travail D:\\dossier  (supprime cuissons et copie légère d'un travail)
+  python cuisson_map.py nettoyer --config cfg.json     (supprime le dossier de travail et la copie légère ; ou --travail / --copie-legere)
 Tout peut aussi se donner en options (--uproject, --map, --sortie ... voir --help).
 """
 import argparse
 import json
 import os
-import shutil
+import re
+import subprocess
 import sys
 import time
+
+if sys.version_info < (3, 11):
+    sys.exit("Python 3.11 ou plus récent est nécessaire (ici %d.%d) ; celui d'Unreal convient : <UE>/Engine/Binaries/ThirdParty/Python3/Win64/python.exe"
+             % sys.version_info[:2])
 
 ICI = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ICI)
 
 from eco_cook import analyse, assemblage, config, cuisson, disque, duree, rapport, ue  # noqa: E402
-from eco_cook.chemins import Montages, norm  # noqa: E402
+from eco_cook.chemins import Montages, norm, octets_lisibles  # noqa: E402
 
 
 def parser():
@@ -51,9 +56,9 @@ def parser():
     p.add_argument("--copie-legere", help="cuire dans une copie légère du projet (jonctions) à cet emplacement")
     p.add_argument("--sans-ddc-materiaux", action="store_true", default=None)
     p.add_argument("--verifier", help="exe du vérificateur d'imports (verifier_pack.exe) lancé sur le pack écrit")
-    p.add_argument("--tolerer", help="racines tolérées par le vérificateur, séparées par des virgules (ex. /Game/ThirdPerson,/Game/Input) ; transmis à --verifier")
+    p.add_argument("--tolerer", help="racines tolérées par le vérificateur, séparées par des virgules (ex. /Game/ThirdPerson,/Game/Input) ; transmis à --verifier ; remplace la liste d'office")
     p.add_argument("--reanalyser", action="store_true", help="avec « cuire » : refaire l'analyse même si une analyse fraîche existe dans le dossier de travail")
-    p.add_argument("--garder", action="store_true", help="ne pas supprimer cuissons et copie légère à la fin")
+    p.add_argument("--garder", action="store_true", help=argparse.SUPPRESS)    # sans effet : rien n'est supprimé d'office
     return p
 
 
@@ -73,23 +78,47 @@ def fusion(a):
 
 
 def _pid_vivant(pid):
-    import subprocess
-    r = subprocess.run(["tasklist", "/FI", "PID eq %d" % pid, "/NH"], capture_output=True, text=True)
-    return str(pid) in r.stdout
+    """Le processus `pid` tourne-t-il, et est-ce bien un Python ? (Windows redonne vite le numéro d'un processus fini à un autre programme.)"""
+    if os.name == "nt":
+        r = subprocess.run(["tasklist", "/FI", "PID eq %d" % pid, "/NH", "/FO", "CSV"], capture_output=True, text=True, errors="replace")
+        return '"%d"' % pid in r.stdout and "python" in r.stdout.lower()
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
 
 
-def verrouiller(travail):
-    """Un seul lancement par dossier de travail (deux cuissons dans le même dossier plantent le cooker)."""
+def _occupant(dossier):
+    """Numéro du processus vivant qui tient le verrou de ce dossier, sinon 0."""
+    try:
+        with open(dossier + "/.verrou", encoding="utf-8") as f:
+            pid = int(f.read().split()[0])
+    except (ValueError, IndexError, OSError):
+        return 0
+    return pid if pid != os.getpid() and _pid_vivant(pid) else 0
+
+
+def verrouiller(dossier, nom="dossier de travail"):
+    """Un seul lancement par dossier de travail ou copie légère (deux cuissons dans le même dossier plantent le cooker)."""
     import atexit
-    f = travail + "/.verrou"
-    if os.path.exists(f):
+    f = dossier + "/.verrou"
+    for _ in range(5):
         try:
-            pid = int(open(f).read().split()[0])
-        except (ValueError, IndexError, OSError):
-            pid = 0
-        if pid and pid != os.getpid() and _pid_vivant(pid):
-            raise SystemExit("refus : le dossier de travail %s est déjà utilisé par le processus %d (verrou %s)" % (travail, pid, f))
-    open(f, "w").write("%d" % os.getpid())
+            with open(f, "x", encoding="utf-8") as h:      # création exclusive : deux lancements au même instant ne passent pas tous les deux
+                h.write("%d" % os.getpid())
+            break
+        except FileExistsError:
+            pid = _occupant(dossier)
+            if pid:
+                raise SystemExit("refus : %s %s déjà utilisé par le processus %d (verrou %s)" % (nom, dossier, pid, f))
+            time.sleep(0.2)                                # verrou d'un lancement arrêté net, ou pas encore rempli par l'autre
+            if not _occupant(dossier) and os.path.exists(f):
+                os.remove(f)
+    else:
+        raise SystemExit("refus : verrou %s impossible à prendre" % f)
     atexit.register(lambda: os.path.exists(f) and os.remove(f))
 
 
@@ -98,7 +127,66 @@ _SIGNES_TRAVAIL = ("analyse.json", "analyse_entree.json", "cuisson.json", "assem
 
 def _ressemble_a_un_travail(d):
     """Dossier non vide sans marqueur : créé par une version antérieure de l'outil (cuit_lotN, analyse.json...) ?"""
-    return any(n.startswith("cuit_lot") or n in _SIGNES_TRAVAIL for n in os.listdir(d))
+    noms = os.listdir(d)       # un seul analyse.json ne prouve rien : « nettoyer » effacerait ensuite un dossier personnel
+    return any(re.fullmatch(r"cuit_lot\d+", n) for n in noms) or sum(n in _SIGNES_TRAVAIL for n in noms) >= 2
+
+
+def proteges(cfg):
+    """Ce qu'un dossier de travail ou une copie légère ne doit jamais être ni contenir."""
+    p = lambda x: os.path.abspath(x) if x else ""  # noqa: E731
+    return [("le dossier du projet", p(os.path.dirname(p(cfg.get("uproject"))) if cfg.get("uproject") else "")), ("le .uproject", p(cfg.get("uproject"))),
+            ("le dossier de sortie", p(cfg.get("sortie"))), ("l'ancien pack", p(cfg.get("ancien_pack")))]
+
+
+def sources(cfg):
+    """Dossiers et fichiers fournis par l'utilisateur dans la config : « nettoyer » ne doit pas les emporter s'ils sont rangés dans le travail."""
+    L = [(k, cfg.get(k)) for k in ("lua", "en_ligne", "assets_toml_reference")]
+    L += [(k, x) for k in ("packs_assets", "avant_packs", "en_ligne_copies", "dossiers_plugins_en_plus") for x in cfg.get(k) or []]
+    L += [("cuits_repris", x.get("dossier") if isinstance(x, dict) else str(x).split("=")[0]) for x in cfg.get("cuits_repris") or []]
+    L.append(("liste blanche", (cfg.get("liste_blanche") or {}).get("fichier")))
+    return [("%s (réglage de la config)" % k, os.path.abspath(x)) for k, x in L if x]
+
+
+def nettoyer(a):
+    """Supprime le dossier de travail et la copie légère. Jamais à travers une jonction (ue.supprimer_copie_legere retire les liens d'abord et
+    refuse s'il en reste), et seulement un dossier que l'outil a créé (marqueur), sans pack fini dedans et sans cuisson en cours."""
+    cfg = fusion(a) if a.config else {k: getattr(a, k) for k in ("uproject", "sortie", "ancien_pack", "travail", "copie_legere")}
+    cibles = [(lib, norm(os.path.abspath(cfg[k])), marq) for lib, k, marq in (
+        ("copie légère", "copie_legere", ue.MARQUEUR_COPIE), ("dossier de travail", "travail", ue.MARQUEUR_TRAVAIL)) if cfg.get(k)]
+    if not cibles:
+        raise SystemExit("nettoyer : donner --config, --travail ou --copie-legere")
+    for lib, d, _m in cibles:
+        ue.refuser_dossier_dangereux(d, lib, proteges(cfg) + sources(cfg))
+        pid = _occupant(d)
+        if pid:
+            raise SystemExit("refus : %s %s est utilisé par une cuisson en cours (processus %d)" % (lib, d, pid))
+        for r, ds, fs in os.walk(d):
+            if assemblage.MARQUEUR in fs:
+                raise SystemExit("refus : %s %s contient un pack fini (%s) : le déplacer d'abord" % (lib, d, norm(r)))
+            ds[:] = [x for x in ds if not ue.est_lien(os.path.join(r, x))]      # les jonctions de la copie mènent au vrai projet
+    for lib, d, marq in cibles:
+        print("%s %s : %s" % (lib, d, "%s libérés" % octets_lisibles(ue.supprimer_copie_legere(d, marq)) if os.path.isdir(d) else "déjà absent"))
+
+
+def verifier_imports(a, cfg, mnt, As):
+    """Lance le vérificateur CUE4Parse sur le pack écrit. Code 0 : rien ne manque ; 2 : défauts ; autre : il n'a pas pu tourner."""
+    cmd = [a.verifier, As["pack"], "--moteur", mnt.moteur]
+    m = re.match(r"(\d+)\.(\d+)", ue.version_moteur(mnt) or "")
+    if m:
+        cmd += ["--version", "UE%s_%s" % m.groups()]
+    for d in reversed(cfg["packs_assets"]):       # le vérificateur cherche d'abord dans le DERNIER donné (l'ancien ne gardait que lui) : le premier de la config
+        cmd += ["--packs", d]
+    if a.tolerer:
+        cmd += ["--tolerer", ",".join(re.sub(r"(?i)^/?Game/", "", x.strip()).strip("/") for x in a.tolerer.split(",") if x.strip())]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        code, texte = r.returncode, (r.stdout + r.stderr)[-1500:]
+    except OSError as e:
+        code, texte = -1, str(e)
+    if code:
+        As["alertes"].append("VÉRIFICATEUR D'IMPORTS : défauts trouvés, NE PAS poser ce pack ; détail au rapport" if code == 2 else
+                             "VÉRIFICATEUR D'IMPORTS : il n'a pas pu tourner (code %d), le pack n'est PAS vérifié ; détail au rapport" % code)
+    return {"code": code, "sortie": texte}
 
 
 def preparer(cfg, a):
@@ -106,9 +194,7 @@ def preparer(cfg, a):
     if not cfg["travail"]:
         raise SystemExit("--travail requis (dossier sur un disque avec de la place, ex. D:\\cuisson)")
     cfg["travail"] = norm(os.path.abspath(cfg["travail"]))
-    protege = [("le dossier du projet", os.path.dirname(cfg["uproject"])), ("le .uproject", cfg["uproject"]),
-               ("le dossier de sortie", cfg["sortie"] and os.path.abspath(cfg["sortie"])),
-               ("l'ancien pack", cfg["ancien_pack"] and os.path.abspath(cfg["ancien_pack"]))]
+    protege = proteges(cfg)
     ue.refuser_dossier_dangereux(cfg["travail"], "dossier de travail", protege)
     if cfg["copie_legere"]:
         ue.refuser_dossier_dangereux(os.path.abspath(cfg["copie_legere"]), "copie légère", protege)
@@ -125,6 +211,13 @@ def preparer(cfg, a):
 
 
 def projet_de_travail(cfg):
+    proj = _projet_de_travail(cfg)
+    if cfg["copie_legere"]:
+        verrouiller(os.path.dirname(proj), "copie légère")
+    return proj
+
+
+def _projet_de_travail(cfg):
     if cfg["copie_legere"]:
         d = norm(os.path.abspath(cfg["copie_legere"]))
         if os.path.exists(d + "/" + os.path.basename(cfg["uproject"])):     # le .uproject est écrit en dernier : copie complète
@@ -138,22 +231,16 @@ def projet_de_travail(cfg):
 
 
 def main():
-    sys.stdout.reconfigure(encoding="utf-8")
+    for flux in (sys.stdout, sys.stderr):        # la fenêtre lit les deux : sans cela les messages de refus arrivent avec des accents cassés
+        flux.reconfigure(encoding="utf-8")
     a = parser().parse_args()
     if a.action == "nettoyer":
-        # jamais de rmtree à travers une jonction : ue.supprimer_copie_legere retire les liens d'abord et refuse s'il en reste
-        # et seulement un dossier que l'outil a créé (marqueur écrit à la création), jamais une racine de disque
-        lib = ue.supprimer_copie_legere(a.copie_legere, ue.MARQUEUR_COPIE) if a.copie_legere else 0
-        n = ue.supprimer_copie_legere(a.travail, ue.MARQUEUR_TRAVAIL) if a.travail else 0
-        print("supprimé : copie %d o, travail %d o" % (lib, n))
-        return
+        return nettoyer(a)
     cfg = fusion(a)
     t0 = time.time()
     if a.action == "lua":
         cfg = config.completer(cfg)
-        mnt = Montages(cfg["uproject"], cfg["moteur"] or None)
-        from eco_cook import toml_assets
-        packs = toml_assets.inventaire_packs(cfg["packs_assets"])
+        mnt = Montages(cfg["uproject"], cfg["moteur"] or None, cfg["dossiers_plugins_en_plus"])
         packs = config.inventaire(cfg)
         r = config.racines_supplementaires(cfg, mnt, packs)
         lr = r["lua"] or {}
@@ -164,6 +251,11 @@ def main():
                           "concatenations_non_resolues": ["%s:%d  %s  [%s]" % tuple(c) for c in lr.get("concat", [])]},
                          indent=1, ensure_ascii=False))
         return
+    if a.action in ("cuire", "assembler"):       # vérifié avant de lancer Unreal, pas après 10 minutes de cuisson
+        if not cfg["sortie"]:
+            raise SystemExit("--sortie requis pour %s" % a.action)
+        if a.verifier and not os.path.isfile(a.verifier):
+            raise SystemExit("--verifier : fichier introuvable : %s" % a.verifier)
     cfg = preparer(cfg, a)
     duree.reinitialiser()
     alertes_disque = disque.avertissements({"travail": cfg["travail"], "sortie": cfg["sortie"]} if a.action == "cuire" else {"travail": cfg["travail"]})
@@ -174,37 +266,43 @@ def main():
         mnt = Montages(proj, cfg["moteur"] or None, cfg["dossiers_plugins_en_plus"])
         R = analyse.recharger(cfg, cfg["travail"], mnt)
         try:
-            cu = json.load(open(cfg["travail"] + "/cuisson.json", encoding="utf-8"))
+            with open(cfg["travail"] + "/cuisson.json", encoding="utf-8") as f:
+                cu = json.load(f)
         except OSError:
             raise SystemExit("assembler : pas de cuisson.json dans %s (lancer « cuire » d'abord)" % cfg["travail"])
         manq = [l["sortie"] for l in cu["lots"] if not os.path.isdir(l["sortie"])]
         if manq:
             raise SystemExit("assembler : dossiers cuits absents : %s" % manq)
+        cuites = {m.lower() for l in cu["lots"] for m in l.get("maps", [])}
+        neuves = [m for m in cfg["maps"] if m.lower() not in cuites]
+        if neuves:
+            R["alertes"].append("CARTE(S) DEMANDÉE(S) ABSENTE(S) DE LA CUISSON REPRISE : %s : relancer « cuire »" % ", ".join(neuves))
         print("assembler : cuisson reprise de %s (%d lot(s)), sans Unreal" % (cfg["travail"], len(cu["lots"])), flush=True)
     else:
         proj = projet_de_travail(cfg)
         mnt = Montages(proj, cfg["moteur"] or None, cfg["dossiers_plugins_en_plus"])
     mnt.nom_projet = os.path.splitext(os.path.basename(cfg["uproject"]))[0]
+    if a.action == "cuire":
+        absents = config.incoherences(cfg, mnt)[1]
+        if len(absents) == len(cfg["dossiers_pack"]) and not cfg.get("_cuits_repris") and not cfg["moteur_inclus"]:
+            raise SystemExit("rien à cuire : aucun des dossiers du pack n'existe dans le projet : %s\n%s" % (
+                ", ".join(absents), "\n".join(config.incoherences(cfg, mnt)[0])))
     if a.action != "assembler":
         with duree.etape("analyse"):
             R = analyse.analyser(cfg, cfg["travail"], proj, reutiliser=(a.action == "cuire" and not a.reanalyser))
     R["alertes"] = list(R.get("alertes", [])) + alertes_disque
+    if a.action == "cuire":
+        R["alertes"] = disque.place_insuffisante(((R.get("fermeture") or {}).get("taille_source") or 0) * 1.45,
+                                                 {"travail": cfg["travail"], "sortie": cfg["sortie"]}) + R["alertes"]
     print(analyse.resume(R), flush=True)
     if a.action == "analyser":
         return
-    if not cfg["sortie"]:
-        raise SystemExit("--sortie requis pour cuire")
     if a.action != "assembler":
         cu = cuisson.cuire(cfg, mnt, proj, list(R["liste_blanche_lua"]), cfg["travail"])
     As = assemblage.assembler(cfg, mnt, cu, R, cfg["travail"])
     if a.verifier:
-        import subprocess
-        cmd = [a.verifier, As["pack"]] + (["--packs", cfg["packs_assets"][0]] if cfg["packs_assets"] else []) + (["--tolerer", a.tolerer] if a.tolerer else [])
         with duree.etape("vérificateur d'imports"):
-            r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
-        As["verification_imports"] = {"code": r.returncode, "sortie": (r.stdout + r.stderr)[-1500:]}
-        if r.returncode != 0:
-            As["alertes"].append("vérificateur d'imports : code %d (imports manquants), voir le rapport" % r.returncode)
+            As["verification_imports"] = verifier_imports(a, cfg, mnt, As)
     t_rap = time.time()
     rap, base = rapport.ecrire(cfg, R, cu, As, time.time() - t0, cfg["sortie"])
     d_rap = time.time() - t_rap
@@ -223,15 +321,15 @@ def main():
     print("rapport :", base + ".md", "| alertes :", len(rap["alertes"]))
     for al in rap["alertes"]:
         if "concaténation" not in al:
-            print("ALERTE", al)
+            print(al if al.startswith("NOTE") else "ALERTE " + al)
     print("durée totale : %s" % duree.lisible(time.time() - t0), flush=True)
-    if not a.garder:
-        print("(les cuissons intermédiaires restent dans %s ; supprimer avec : cuisson_map.py nettoyer --travail ...)" % cfg["travail"])
+    if a.action == "cuire":
+        print("(les cuissons intermédiaires restent dans %s, pour « assembler » ; les supprimer : cuisson_map.py nettoyer --travail \"%s\")" % ((cfg["travail"],) * 2))
     v = As.get("verification_imports")
     if v and v["code"] != 0:
         # échec explicite : le pack est écrit (pour l'examiner) mais il ne doit pas être posé
-        print("ÉCHEC : le vérificateur d'imports signale des imports manquants (code %d) : NE PAS poser ce pack ; détail dans %s.md"
-              % (v["code"], base), flush=True)
+        print("ÉCHEC : le vérificateur d'imports %s (code %d) : NE PAS poser ce pack ; détail dans %s.md" % (
+            "signale des défauts" if v["code"] == 2 else "n'a pas pu tourner", v["code"], base), flush=True)
         sys.exit(2)
 
 

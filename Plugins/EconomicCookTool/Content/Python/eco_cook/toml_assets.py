@@ -14,9 +14,12 @@ def lire_texte(p):
 
 
 def lire(chemin_toml):
-    """-> dict(meta_brut, requirements, unreal_folders, version_unreal, plugin, entrees={cle: (section, valeur_brute, chemin)})."""
+    """-> dict(requirements, unreal_folders, version_unreal, plugin, entrees={cle: (section, valeur_brute, chemin)},
+    lignes=[(cle, section, valeur_brute, chemin)] dans l'ordre du fichier, homonymes={cle: [(section, brut, chemin)]}, doublons=[cle]).
+    Une même clé peut exister dans deux sections (Rain en particules ET en texture) : `entrees` garde la dernière, `homonymes` les autres.
+    Deux fois dans la MÊME section, c'est une erreur du fichier (TOML invalide) : seule la dernière compte, la clé est listée dans `doublons`."""
     t = lire_texte(chemin_toml)
-    R = {"requirements": [], "unreal_folders": [], "version_unreal": "", "plugin": False, "entrees": {}, "texte": t}
+    R = {"requirements": [], "unreal_folders": [], "version_unreal": "", "plugin": False, "entrees": {}, "lignes": [], "homonymes": {}, "doublons": [], "texte": t}
     m = re.search(r"assets_requirements\s*=\s*\[(.*?)\]", t, re.S)
     if m:
         R["requirements"] = re.findall(r'"([^"]+)"', re.sub(r"#.*", "", m.group(1)))
@@ -26,10 +29,11 @@ def lire(chemin_toml):
     m = re.search(r'unreal_version\s*=\s*"([^"]*)"', t)
     if m:
         R["version_unreal"] = m.group(1)
-    R["plugin"] = re.search(r"is_plugin_content\s*=\s*true", t) is not None
+    R["plugin"] = re.search(r"^\s*is_plugin_content\s*=\s*true", t, re.M) is not None
     for k in ("title", "author", "version"):
         m = re.search(r'^\s*%s\s*=\s*"([^"]*)"' % k, t, re.M)
         R[k] = m.group(1) if m else ""
+    vues = {}                                   # (clé, section) -> valeur, dans l'ordre du fichier
     section = None
     for ligne in t.splitlines():
         s = ligne.strip()
@@ -48,7 +52,15 @@ def lire(chemin_toml):
                 brut = m.group(2).split(" #")[0].strip()
                 ch = re.search(r'path\s*=\s*"([^"]*)"', brut) if brut.startswith("{") else re.match(r'"([^"]*)"', brut)
                 if ch:
-                    R["entrees"][m.group(1)] = (section, brut, ch.group(1))
+                    cle = m.group(1)
+                    if vues.pop((cle, section), None):
+                        R["doublons"].append(cle)
+                    vues[(cle, section)] = (section, brut, ch.group(1))
+    for (cle, _s), v in vues.items():
+        if cle in R["entrees"]:
+            R["homonymes"].setdefault(cle, []).append(R["entrees"][cle])
+        R["entrees"][cle] = v
+        R["lignes"].append((cle,) + v)
     return R
 
 
@@ -63,17 +75,22 @@ def paquet_vers_chemin(paquet, plugin):
     return p if plugin else p.split("/", 1)[1]
 
 
+def _texte(s):
+    """Texte entre guillemets TOML : un guillemet ou un « \\ » dans un titre rendrait le fichier illisible."""
+    return str(s).replace("\\", "/").replace('"', "'")
+
+
 def ecrire(chemin, meta, requirements, unreal_folders, version_unreal, plugin, entrees):
     """entrees : {section: [(cle, valeur_brute)]}. Écrit en CRLF (comme Forge)."""
     L = []
     L.append("# vault configurations")
     L.append("[meta]")
     L.append("    # friendly name")
-    L.append('    title =                 "%s"' % meta.get("title", ""))
+    L.append('    title =                 "%s"' % _texte(meta.get("title", "")))
     L.append("    # contributors")
-    L.append('    author =                "%s"' % meta.get("author", ""))
+    L.append('    author =                "%s"' % _texte(meta.get("author", "")))
     L.append("    # version")
-    L.append('    version =               "%s"' % meta.get("version", "0.0.1"))
+    L.append('    version =               "%s"' % _texte(meta.get("version", "0.0.1")))
     L.append("")
     L.append("# asset pack configurations")
     L.append("[asset_pack]")
@@ -97,8 +114,8 @@ def ecrire(chemin, meta, requirements, unreal_folders, version_unreal, plugin, e
     L.append("")
     L.append("# assets files")
     L.append("[assets]")
-    for s in SECTIONS:
-        L.append("    # %s" % _TITRES[s])
+    for s in SECTIONS + [x for x in entrees if x not in SECTIONS]:       # une section inconnue de l'outil est gardée telle quelle
+        L.append("    # %s" % _TITRES.get(s, s))
         L.append("    [assets.%s]" % s)
         for cle, val in entrees.get(s, []):
             L.append("        %s = %s" % (cle, val))
@@ -109,7 +126,7 @@ def ecrire(chemin, meta, requirements, unreal_folders, version_unreal, plugin, e
 
 def inventaire_packs(dossiers_assets):
     """Lit tous les Assets.toml sous des dossiers « Assets » de serveurs.
-    -> {pack: {'dossier', 'plugin', 'unreal_folders', 'entrees': {...}}}"""
+    -> {pack: {'dossier', 'plugin', 'unreal_folders', 'requirements', 'entrees': {...}, 'homonymes': {...}}}"""
     out = {}
     for base in dossiers_assets:
         if not os.path.isdir(base):
@@ -117,7 +134,22 @@ def inventaire_packs(dossiers_assets):
         for pack in sorted(os.listdir(base)):
             t = os.path.join(base, pack, "Assets.toml")
             if os.path.isfile(t) and pack not in out:
-                r = lire(t)
-                out[pack] = {"dossier": (base + "/" + pack).replace("\\", "/"), "plugin": r["plugin"],
-                             "unreal_folders": r["unreal_folders"], "entrees": r["entrees"]}
+                out[pack] = info_pack(lire(t), (base + "/" + pack).replace("\\", "/"))
     return out
+
+
+def info_pack(r, dossier):
+    return {"dossier": dossier, "plugin": r["plugin"], "unreal_folders": r["unreal_folders"], "requirements": r["requirements"],
+            "entrees": r["entrees"], "homonymes": r["homonymes"]}
+
+
+def requis_transitifs(prerequis, packs):
+    """Prérequis du pack et prérequis de ces prérequis (même règle que le vérificateur d'imports). -> {nom en minuscules}"""
+    par_nom = {n.lower(): i for n, i in (packs or {}).items()}
+    vus, pile = set(), list(prerequis or [])
+    while pile:
+        n = pile.pop().lower()
+        if n not in vus:
+            vus.add(n)
+            pile += par_nom.get(n, {}).get("requirements", [])
+    return vus

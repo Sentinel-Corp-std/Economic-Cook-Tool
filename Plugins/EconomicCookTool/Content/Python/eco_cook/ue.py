@@ -18,7 +18,8 @@ def exe_cmd(mnt):
 
 def version_moteur(mnt):
     try:
-        v = json.load(open(mnt.moteur + "/Engine/Build/Build.version", encoding="utf-8"))
+        with open(mnt.moteur + "/Engine/Build/Build.version", encoding="utf-8") as f:
+            v = json.load(f)
         return "%d.%d.%d" % (v["MajorVersion"], v["MinorVersion"], v["PatchVersion"])
     except Exception:
         return mnt.version
@@ -34,12 +35,21 @@ def lancer(commande, journal, env=None, echo=True):
         p = subprocess.Popen(commande, stdout=f, stderr=subprocess.STDOUT, env=e)
         try:
             code = p.wait()
-        except KeyboardInterrupt:
-            p.kill()
+        except BaseException:
+            _tuer_arbre(p)
             raise
     if echo:
         print("  -> code %d en %.0f s (journal %s)" % (code, time.time() - t0, journal), flush=True)
     return code
+
+
+def _tuer_arbre(p):
+    """Arrête le processus et ses enfants (les compilateurs de shaders gardaient sinon des fichiers du projet ouverts)."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+    if p.poll() is None:
+        p.kill()
+    p.wait()
 
 
 def _junction(lien, cible):
@@ -61,7 +71,8 @@ def creer_copie_legere(uproject, dest, plugin_python=True, plugins_en_plus=()):
     # marqueur en premier : `nettoyer` ne supprime que ce que l'outil a créé
     with open(dest + "/" + MARQUEUR_COPIE, "w", encoding="utf-8") as f:
         f.write("copie légère écrite par economic-cook-tool ; peut être supprimée avec « nettoyer --copie-legere »\n")
-    u = json.load(open(uproject, encoding="utf-8-sig"))
+    with open(uproject, encoding="utf-8-sig") as f:
+        u = json.load(f)
     if plugin_python:
         if not any(p.get("Name") == "PythonScriptPlugin" for p in u.get("Plugins", [])):
             u.setdefault("Plugins", []).append({"Name": "PythonScriptPlugin", "Enabled": True})
@@ -78,7 +89,7 @@ def creer_copie_legere(uproject, dest, plugin_python=True, plugins_en_plus=()):
     return dest + "/" + nom
 
 
-def _est_lien(p):
+def est_lien(p):
     """Jonction, lien symbolique ou tout point de réanalyse Windows (sans suivre la cible)."""
     try:
         st = os.lstat(p)
@@ -94,7 +105,7 @@ def _retirer_liens(dossier):
     for racine, dossiers, fichiers in os.walk(dossier, followlinks=False):
         for nom in list(dossiers) + list(fichiers):
             p = os.path.join(racine, nom)
-            if _est_lien(p):
+            if est_lien(p):
                 if os.path.isdir(p) and not os.path.islink(p):
                     os.rmdir(p)          # jonction : supprime le lien seulement
                 else:
@@ -140,12 +151,12 @@ def supprimer_copie_legere(dest, marqueur=None):
     if not os.path.isdir(dest):
         return 0
     refuser_dossier_dangereux(dest, "dossier à supprimer")
-    if _est_lien(dest):
+    if est_lien(dest):
         raise SystemExit("refus : %s est lui-même un lien" % dest)
     if marqueur and not os.path.isfile(os.path.join(dest, marqueur)):
         raise SystemExit("refus : %s n'a pas été créé par cet outil (pas de fichier %s) ; rien n'a été supprimé" % (dest, marqueur))
     _retirer_liens(dest)
-    restants = [os.path.join(r, n) for r, ds, fs in os.walk(dest, followlinks=False) for n in ds + fs if _est_lien(os.path.join(r, n))]
+    restants = [os.path.join(r, n) for r, ds, fs in os.walk(dest, followlinks=False) for n in ds + fs if est_lien(os.path.join(r, n))]
     if restants:
         raise SystemExit("refus de supprimer : liens restants %s" % restants[:3])
     libere = 0
@@ -157,7 +168,7 @@ def supprimer_copie_legere(dest, marqueur=None):
                 pass
 
     def _ro(fonction, chemin, _info):
-        if _est_lien(chemin):
+        if est_lien(chemin):
             raise SystemExit("refus : lien rencontré pendant la suppression : " + chemin)
         os.chmod(chemin, stat.S_IWRITE)
         fonction(chemin)

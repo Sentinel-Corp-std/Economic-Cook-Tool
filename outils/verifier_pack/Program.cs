@@ -1,9 +1,9 @@
-// verifier_pack : verifie les imports des paquets cuits d'un pack nanos .
-// Usage : verifier_pack <dossier_pack> [--packs <racine_des_packs>] [--ok-roots A,B] [--tsv sortie.tsv] [--version UE5_7]
+// verifier_pack : verifie les imports des paquets cuits d'un pack nanos.
+// Usage : verifier_pack <dossier_pack> [--packs <racine_des_packs>]... [--moteur <racine UE>] [--tolerer A,B] [--ok-roots A,B] [--tsv sortie.tsv] [--version UE5_7]
 //  - pack = dossier avec Assets.toml + <unreal_folder>/... (.uasset/.uexp/.ubulk)
 //  - un import vers /Script, /Engine, une racine « ok » (NanosWorld, plugins moteur) est ignore ;
 //  - un import vers un paquet qui n'est ni dans le pack ni dans ses assets_requirements (transitifs, cherches dans --packs) = MANQUANT.
-// Code de sortie : 0 si 0 manquant, 2 sinon.
+// Code de sortie : 0 si 0 manquant, 2 si defauts, 1 si la commande est mal donnee (rien n'a ete verifie).
 using System.Text.RegularExpressions;
 using CUE4Parse.UE4.Assets;
 using CUE4Parse.UE4.Assets.Objects;
@@ -12,9 +12,10 @@ using CUE4Parse.UE4.Versions;
 using CUE4Parse.FileProvider;
 using CUE4Parse.MappingsProvider;
 
-if (args.Length < 1) { Console.Error.WriteLine("usage: verifier_pack <pack> [--packs <racine>] [--ok-roots A,B] [--tsv out] [--version UE5_7] [--moteur <racine UE>]"); return 1; }
+if (args.Length < 1) { Console.Error.WriteLine("usage: verifier_pack <pack> [--packs <racine>]... [--moteur <racine UE>] [--tolerer A,B] [--ok-roots A,B] [--tsv out] [--version UE5_7]"); return 1; }
 string packDir = args[0].TrimEnd('\\', '/');
-string packsRoot = Path.GetDirectoryName(packDir)!;
+if (!File.Exists(Path.Combine(packDir, "Assets.toml"))) { Console.Error.WriteLine($"pas d'Assets.toml dans {packDir}"); return 1; }
+var packsRoots = new List<string>();
 string? tsv = null; string ver = "UE5_7";
 string moteurRacine = Environment.GetEnvironmentVariable("UE_ROOT") ?? @"C:\Program Files\Epic Games\UE_5.7";
 var tolerer = new List<string> { "ThirdPerson", "Input", "Characters/Mannequins", "LevelPrototyping", "Collections", "Developers", "Splash" };
@@ -22,13 +23,18 @@ var toleres = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 var okRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Script", "Engine", "NanosWorld", "Temp", "Memory" };
 for (int i = 1; i < args.Length; i++)
 {
-    if (args[i] == "--packs") packsRoot = args[++i];
+    if (i + 1 >= args.Length) { Console.Error.WriteLine($"option sans valeur : {args[i]}"); return 1; }
+    if (args[i] == "--packs") packsRoots.Insert(0, args[++i]);   // le dernier donne est cherche en premier
     else if (args[i] == "--tsv") tsv = args[++i];
     else if (args[i] == "--version") ver = args[++i];
     else if (args[i] == "--moteur") moteurRacine = args[++i];
-    else if (args[i] == "--tolerer") { tolerer.Clear(); foreach (var r in args[++i].Split(',', StringSplitOptions.RemoveEmptyEntries)) tolerer.Add(r.Trim().Trim('/')); }
+    else if (args[i] == "--tolerer") { tolerer.Clear(); foreach (var r in args[++i].Split(',', StringSplitOptions.RemoveEmptyEntries)) tolerer.Add(Regex.Replace(r.Trim().Trim('/'), "^Game/", "", RegexOptions.IgnoreCase)); }
     else if (args[i] == "--ok-roots") foreach (var r in args[++i].Split(',', StringSplitOptions.RemoveEmptyEntries)) okRoots.Add(r.Trim());
+    else { Console.Error.WriteLine($"option inconnue : {args[i]}"); return 1; }
 }
+if (packsRoots.Count == 0) packsRoots.Add(Path.GetDirectoryName(Path.GetFullPath(packDir))!);
+if (!Directory.Exists(Path.Combine(moteurRacine, "Engine", "Plugins"))) { Console.Error.WriteLine($"moteur introuvable : {moteurRacine} (donner --moteur <racine UE>)"); return 1; }
+if (!Enum.TryParse<EGame>("GAME_" + ver, out var egame)) { Console.Error.WriteLine($"version d'Unreal inconnue : {ver} (ex. UE5_7)"); return 1; }
 // racines des plugins moteur (Content montee sous /NomDuPlugin)
 var moteur = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["Engine"] = Path.Combine(moteurRacine, "Engine", "Content") };
 foreach (var up in Directory.EnumerateFiles(Path.Combine(moteurRacine, "Engine", "Plugins"), "*.uplugin", SearchOption.AllDirectories))
@@ -56,7 +62,7 @@ static (List<string> folders, List<string> reqs, bool plugin) LireToml(string di
         }
         return l;
     }
-    var pl = Regex.Match(t, @"is_plugin_content\s*=\s*(true|false)").Groups[1].Value == "true";
+    var pl = Regex.Match(t, @"(?m)^\s*is_plugin_content\s*=\s*(true|false)").Groups[1].Value == "true";
     return (Liste("unreal_folders"), Liste("assets_requirements"), pl);
 }
 
@@ -91,15 +97,14 @@ while (queue.Count > 0)
 {
     var r = queue.Dequeue();
     if (!seenReq.Add(r)) continue;
-    var d = Path.Combine(packsRoot, r);
-    if (!File.Exists(Path.Combine(d, "Assets.toml"))) { reqManquants.Add(r); continue; }
+    var d = packsRoots.Select(b => Path.Combine(b, r)).FirstOrDefault(x => File.Exists(Path.Combine(x, "Assets.toml")));
+    if (d == null) { reqManquants.Add(r); continue; }
     var (f2, q2, pl2) = LireToml(d);
     foreach (var x in f2) roots.Add(x);
     foreach (var p in Indexer(d, f2, pl2)) present.Add(p);
     foreach (var x in q2) queue.Enqueue(x);
 }
 
-var egame = Enum.Parse<EGame>("GAME_" + ver);
 var vc = new VersionContainer(egame);
 var provider = new DefaultFileProvider(packDir, SearchOption.AllDirectories, vc, StringComparer.OrdinalIgnoreCase);
 provider.MappingsContainer = new DummyMappings();
@@ -136,7 +141,7 @@ foreach (var gf in provider.Files.Values)
                 {
                     if (!moteurAbsent.TryGetValue(name, out var lm)) moteurAbsent[name] = lm = new List<string>();
                     lm.Add(citeur);
-                    lignes.Add($"{citeur}\t{name}\tabsent du moteur 5.7 (racine plugin moteur)");
+                    lignes.Add($"{citeur}\t{name}\tabsent du moteur {ver} (racine plugin moteur)");
                     continue;
                 }
             }
@@ -159,7 +164,7 @@ foreach (var gf in provider.Files.Values)
     }
 }
 Console.WriteLine($"pack={Path.GetFileName(packDir)} dossiers=[{string.Join(',', folders)}] plugin={plugin} requirements=[{string.Join(',', seenReq)}]");
-if (reqManquants.Count > 0) Console.WriteLine($"REQUIREMENTS introuvables dans {packsRoot} : {string.Join(',', reqManquants)}");
+if (reqManquants.Count > 0) Console.WriteLine($"REQUIREMENTS introuvables dans {string.Join(" ; ", packsRoots)} : {string.Join(',', reqManquants)}");
 Console.WriteLine($"paquets lus={nb} illisibles={erreurs} cibles_manquantes={manquants.Count} racines_inconnues={racinesInconnues.Count} absents_du_moteur={moteurAbsent.Count} hors_pack_toleres={toleres.Count}");
 foreach (var kv in toleres.OrderByDescending(k => k.Value).Take(10)) Console.WriteLine($"  hors pack, toléré {kv.Key} ({kv.Value} imports)");
 foreach (var kv in manquants.OrderByDescending(k => k.Value.Count).Take(15))

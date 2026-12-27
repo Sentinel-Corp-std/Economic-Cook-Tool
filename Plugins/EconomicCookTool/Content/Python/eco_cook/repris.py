@@ -14,9 +14,11 @@ Entrées de config, par ordre de priorité (plusieurs entrées peuvent viser le 
   inclure : facultatif, sous-dossiers de Content/ à considérer (défaut : tout) ;
   tout    : facultatif, reprendre TOUS les fichiers de l'entrée au lieu de la seule fermeture (déconseillé)."""
 import os
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 
 from . import imports_cuits, toml_assets
-from .chemins import EXT_CUIT, norm
+from .chemins import EXT_CUIT, norm, parcourir
 
 
 def normaliser(cfg):
@@ -107,12 +109,9 @@ class Sources:
             bases = [e["racine"] + "/" + x for x in e["inclure"]] if e["inclure"] else [e["racine"]]
             groupes = {}                                  # chemin dans le pack sans extension -> {dst: source}
             for b in bases:
-                for r, _, fs in os.walk(b):
-                    for f in fs:
-                        if not f.endswith(EXT_CUIT):
-                            continue
-                        p = norm(os.path.join(r, f))
-                        dst = e["prefixe"] + "/" + norm(os.path.relpath(p, e["racine"]))
+                for rel, p, _t in parcourir(b):
+                    if rel.endswith(EXT_CUIT):
+                        dst = e["prefixe"] + b[len(e["racine"]):] + "/" + rel
                         groupes.setdefault(dst.rsplit(".", 1)[0], {})[dst] = p
             n_paquets = 0
             for base, fichiers in groupes.items():
@@ -167,10 +166,10 @@ def fermeture(cfg, racines):
     plugin = S.plugin
     mont = {m.lower() for m in montages(cfg)}
     R = {"fichiers": {}, "paquets": {}, "manquants": [], "externes": {}, "illisibles": [], "par_entree": S.par_entree}
-    file = [(q, raison, None, "dur") for q, raison in sorted(racines.items())]
+    file = deque((q, raison, None, "dur") for q, raison in sorted(racines.items()))
     vus = set()
     while file:
-        q, raison, par, genre = file.pop(0)
+        q, raison, par, genre = file.popleft()
         if q.lower() in vus:
             continue
         vus.add(q.lower())
@@ -219,12 +218,14 @@ def imports_vers_montages(cfg, chemins):
         return {}, {}
     pat = [("/" + m + "/").encode() if plugin else ("/Game/" + m + "/").encode() for m in montages(cfg)]
     out, ko_tout = {}, {}
-    cand = []
-    for q, f in chemins.items():                         # tri rapide : seuls les fichiers qui contiennent le nom du montage sont lus
-        with open(f, "rb") as h:
-            b = h.read()
-        if any(p in b or p.lower() in b.lower() for p in pat):
-            cand.append((q, f))
+
+    def cite(qf):                                        # tri rapide : seuls les fichiers qui contiennent le nom du montage sont lus
+        with open(qf[1], "rb") as h:
+            b = h.read().lower()
+        return any(p.lower() in b for p in pat)
+    paires = list(chemins.items())
+    with ThreadPoolExecutor(max_workers=min(16, max(4, os.cpu_count() or 4))) as ex:
+        cand = [qf for qf, oui in zip(paires, ex.map(cite, paires)) if oui]
     ok, ko = lire_imports([f for _q, f in cand])
     ko_tout.update(ko)
     for q, f in cand:
@@ -260,7 +261,7 @@ def controler(cfg, mnt, existe_pack, F, packs):
     existe_pack : {chemin dans le pack sans extension, minuscules} ; F : résultat de fermeture().
     -> dict(imports, fournis_par, manquants=[{'paquet','importe_par','raison'}], souples_manquants=[...])"""
     plugin = bool(cfg.get("plugin"))
-    requis = {r.lower() for r in cfg.get("prerequis") or []}
+    requis = toml_assets.requis_transitifs(cfg.get("prerequis"), packs)
     mont_req = {}                                         # '/game/sostylized' -> (pack, dossier du pack, plugin)
     for nom, info in (packs or {}).items():
         if nom.lower() not in requis:

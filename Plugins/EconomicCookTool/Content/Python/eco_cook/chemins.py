@@ -15,8 +15,52 @@ def norm(p):
 
 
 def lire_uproject(uproject):
-    with open(uproject, "r", encoding="utf-8-sig") as f:
-        return json.load(f)
+    try:
+        with open(uproject, "r", encoding="utf-8-sig") as f:
+            return json.load(f)
+    except OSError:
+        raise SystemExit("projet introuvable ou illisible : " + uproject)
+    except ValueError as e:
+        raise SystemExit("projet illisible (JSON invalide) : %s : %s" % (uproject, e))
+
+
+_REFERENCE = re.compile(r"^(?:/Script/)?[A-Za-z0-9_.]+'(/.+)'$")
+
+
+def paquet_propre(texte):
+    """Nom de paquet tel que l'outil l'attend, à partir de ce qu'on colle d'habitude : espaces, « \\ », /Game/A/B.B (chemin d'objet),
+    /Script/Engine.World'/Game/A/B.B' (« Copier la référence » du Content Browser), /Game/A/* ou /Game/A/ (dossier)."""
+    p = norm(texte.strip().strip('"').strip())
+    m = _REFERENCE.match(p)
+    if m:
+        p = m.group(1)
+    if p.endswith("/*"):
+        p = p[:-2]
+    p = p.rstrip("/")
+    tete, _, nom = p.rpartition("/")
+    return tete + "/" + nom.split(".", 1)[0] if tete else p
+
+
+def parcourir(base):
+    """(chemin relatif avec des « / », chemin complet, octets) de chaque fichier sous `base` ; rien si le dossier n'existe pas.
+    Lecture seule. La taille vient de la liste du dossier (pas d'appel par fichier sous Windows). Les jonctions sont suivies quelle que
+    soit la version de Python (os.walk ne les suit plus depuis 3.12 : la fenêtre et la ligne de commande ne voyaient pas les mêmes assets)."""
+    pile = [(norm(str(base)).rstrip("/") or "/", "")]
+    while pile:
+        d, rel = pile.pop()
+        try:
+            with os.scandir(d) as it:
+                entrees = sorted(it, key=lambda e: e.name)
+        except OSError:
+            continue
+        for e in entrees:
+            try:
+                if e.is_dir(follow_symlinks=False):
+                    pile.append((d + "/" + e.name, rel + e.name + "/"))
+                elif not e.is_dir():
+                    yield rel + e.name, d + "/" + e.name, e.stat().st_size
+            except OSError:
+                continue
 
 
 def _moteurs_du_launcher(assoc):
@@ -95,7 +139,7 @@ class Montages:
             return {"nom": "Game", "content": self.racine + "/Content", "genre": "game",
                     "cuit": "Content"}
         if n == "engine":
-            return {"nom": "Engine", "content": self.moteur + "/Engine/Content", "genre": "engine", "cuit": None}
+            return {"nom": "Engine", "content": self.moteur + "/Engine/Content", "genre": "engine", "cuit": "@moteur/Engine/Content"}
         p = self.plugins_projet().get(n)
         if p:
             rel = os.path.relpath(p[1], self.racine).replace("\\", "/")
@@ -126,8 +170,10 @@ class Montages:
         b = f[: f.rfind(".")]
         t = 0
         for e in (".uasset", ".umap", ".uexp", ".ubulk", ".uptnl"):
-            if os.path.exists(b + e):
-                t += os.path.getsize(b + e)
+            try:
+                t += os.stat(b + e).st_size
+            except OSError:
+                pass
         return t
 
     def paquets_du_dossier(self, dossier):
@@ -136,14 +182,9 @@ class Montages:
         m = self.montage(parts[0])
         if not m:
             return []
-        base = m["content"] + ("/" + parts[1] if len(parts) > 1 else "")
-        out = []
-        for d, _, fs in os.walk(base):
-            for f in fs:
-                if f.endswith(EXT_SOURCE):
-                    rel = os.path.relpath(os.path.join(d, f), m["content"]).replace("\\", "/")
-                    out.append("/" + m["nom"] + "/" + rel.rsplit(".", 1)[0])
-        return out
+        sous = parts[1] + "/" if len(parts) > 1 else ""
+        return ["/" + m["nom"] + "/" + sous + rel.rsplit(".", 1)[0]
+                for rel, _p, _t in parcourir(m["content"] + "/" + sous) if rel.endswith(EXT_SOURCE)]
 
     def acteurs_externes(self, paquet_carte):
         """Paquets __ExternalActors__ / __ExternalObjects__ d'une carte World Partition (disque)."""
@@ -153,14 +194,8 @@ class Montages:
             return []
         out = []
         for racine in ("__ExternalActors__", "__ExternalObjects__"):
-            base = m["content"] + "/" + racine + "/" + parts[1]
-            if not os.path.isdir(base):
-                continue
-            for d, _, fs in os.walk(base):
-                for f in fs:
-                    if f.endswith(".uasset"):
-                        rel = os.path.relpath(os.path.join(d, f), m["content"]).replace("\\", "/")
-                        out.append("/" + m["nom"] + "/" + rel[:-7])
+            sous = racine + "/" + parts[1] + "/"
+            out += ["/" + m["nom"] + "/" + sous + rel[:-7] for rel, _p, _t in parcourir(m["content"] + "/" + sous) if rel.endswith(".uasset")]
         return out
 
     # ---- cuit
@@ -183,17 +218,16 @@ def paquet_de_fichier_cuit(rel):
 def lire_taille_cuite(dossier):
     """{chemin relatif sans extension: octets} pour tous les fichiers cuits d'un dossier."""
     out = {}
-    for d, _, fs in os.walk(dossier):
-        for f in fs:
-            if f.endswith(EXT_CUIT):
-                p = os.path.join(d, f)
-                rel = norm(os.path.relpath(p, dossier))
-                k = rel.rsplit(".", 1)[0]
-                out[k] = out.get(k, 0) + os.path.getsize(p)
+    for rel, _p, taille in parcourir(dossier):
+        if rel.endswith(EXT_CUIT):
+            k = rel.rsplit(".", 1)[0]
+            out[k] = out.get(k, 0) + taille
     return out
 
 
 def octets_lisibles(n):
+    if n < 0:
+        return "-" + octets_lisibles(-n)
     for u in ("o", "Ko", "Mo", "Go"):
         if n < 1024 or u == "Go":
             return ("%d %s" % (n, u)) if u == "o" else ("%.2f %s" % (n, u))

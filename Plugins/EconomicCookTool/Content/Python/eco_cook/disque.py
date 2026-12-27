@@ -1,6 +1,9 @@
 """Type du disque (SSD / disque rotatif) d'un dossier : avertissement seulement, jamais bloquant ; repli silencieux."""
 import os
+import shutil
 import subprocess
+
+from .chemins import octets_lisibles
 
 _CACHE = {}
 
@@ -30,6 +33,25 @@ def type_media(chemin, delai=25):
         res = ""
     _CACHE[l] = res
     return res
+
+
+def place_insuffisante(besoin, dossiers):
+    """Prévient AVANT de cuire si un disque n'a pas `besoin` octets libres (estimation haute de l'analyse) ; jamais bloquant.
+    Travail et sortie sur le même disque ne comptent qu'une fois (liens durs)."""
+    out, vus = [], set()
+    for lib, p in dossiers.items():
+        d = os.path.abspath(p) if p else ""
+        while d and not os.path.isdir(d) and os.path.dirname(d) != d:      # le dossier peut ne pas exister encore
+            d = os.path.dirname(d)
+        try:
+            vol, libre = os.stat(d).st_dev, shutil.disk_usage(d).free
+        except (OSError, ValueError):
+            continue
+        if vol not in vus and libre < besoin:
+            out.append("PLACE DISQUE : %s libres pour le dossier « %s » (%s), la cuisson peut en demander jusqu'à %s : elle risque de s'arrêter en route"
+                       % (octets_lisibles(libre), lib, p, octets_lisibles(int(besoin))))
+        vus.add(vol)
+    return out
 
 
 def avertissements(dossiers):

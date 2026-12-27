@@ -29,4 +29,4 @@ def etape(nom, afficher=True):
 def lisible(s):
     if s < 90:
         return "%.1f s" % s
-    return "%d min %02d s" % (s // 60, round(s) % 60)
+    return "%d min %02d s" % divmod(round(s), 60)

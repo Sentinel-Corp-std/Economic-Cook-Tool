@@ -12,7 +12,7 @@ import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 
-from .chemins import norm
+from .chemins import norm, parcourir
 
 _MD5 = re.compile(r"^([0-9a-fA-F]{32})\s+\*?(.+?)\s*$")
 CARTE_EXT = (".umap",)
@@ -38,14 +38,23 @@ def md5_liste(chemins):
 def lire_manifeste(chemin, nom_pack=""):
     """-> {chemin_relatif: md5} ; préfixe commun « ./ » ou « nom_pack/ » retiré."""
     out = {}
-    with open(chemin, "r", encoding="utf-8-sig", errors="replace") as f:
-        for ligne in f:
-            m = _MD5.match(ligne.rstrip("\r\n"))
-            if m:
-                out[norm(m.group(2))] = m.group(1).lower()
+    with open(chemin, "rb") as f:
+        brut = f.read()
+    # « ssh … > md5.txt » dans PowerShell écrit de l'UTF-16 : lu en UTF-8, aucune ligne n'était reconnue et tout passait pour nouveau
+    texte = brut.decode("utf-16" if brut[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig", errors="replace")
+    for ligne in texte.splitlines():
+        m = _MD5.match(ligne)
+        if m:
+            out[norm(m.group(2))] = m.group(1).lower()
+    if not out:
+        raise SystemExit("en_ligne : aucune ligne « md5  chemin » dans %s (attendu : la sortie de md5sum)" % chemin)
     for pref in ("./", (nom_pack + "/") if nom_pack else None):
         if pref and out and all(k.startswith(pref) for k in out):
             out = {k[len(pref):]: v for k, v in out.items()}
+    # le dossier en ligne peut porter un autre nom que le nouveau pack : c'est celui qui contient l'Assets.toml
+    racines = [k[:-len("Assets.toml")] for k in out if k.endswith("/Assets.toml")]
+    if "Assets.toml" not in out and len(racines) == 1 and all(k.startswith(racines[0]) for k in out):
+        out = {k[len(racines[0]):]: v for k, v in out.items()}
     return out
 
 
@@ -56,11 +65,7 @@ class EnLigne:
         self.source = norm(source)
         self.dossier = self.source if os.path.isdir(source) else None
         if self.dossier:
-            self.fichiers = {}
-            for r, _, fs in os.walk(source):
-                for f in fs:
-                    p = norm(os.path.join(r, f))
-                    self.fichiers[norm(os.path.relpath(p, source))] = None      # md5 calculé à la demande
+            self.fichiers = {rel: None for rel, _p, _t in parcourir(source)}      # md5 calculé à la demande
         elif os.path.isfile(source):
             self.fichiers = lire_manifeste(source, nom_pack)
         else:
@@ -81,6 +86,13 @@ class EnLigne:
             self.fichiers[k] = md5_fichier(self.dossier + "/" + k)
         return self.fichiers[k]
 
+    def calculer(self, rels):
+        """Calcule d'avance, en parallèle, les md5 de ces fichiers (référence = dossier)."""
+        if self.dossier:
+            k = [self._min[r.lower()] for r in rels if r.lower() in self._min]
+            h = md5_liste([self.dossier + "/" + x for x in k if self.fichiers[x] is None])
+            self.fichiers.update({x: h[self.dossier + "/" + x] for x in k if self.fichiers[x] is None})
+
     def chemin_local(self, rel):
         k = self._min.get(rel.lower())
         return (self.dossier + "/" + k) if (k and self.dossier) else None
@@ -97,7 +109,8 @@ def octets_differents(a, b):
                 break
             m = min(len(x), len(y))
             if x[:m] != y[:m]:
-                n += sum(1 for i in range(m) if x[i] != y[i])
+                # ou exclusif sur tout le bloc d'un coup : les octets non nuls sont ceux qui diffèrent (un octet à la fois : ~0,3 s par bloc)
+                n += m - (int.from_bytes(x[:m], "little") ^ int.from_bytes(y[:m], "little")).to_bytes(m, "little").count(0)
             n += abs(len(x) - len(y))
     return n, tb - ta
 
@@ -108,20 +121,19 @@ def delta(pack, en_ligne, autres_copies=(), ignorer=(".eco_cook_map",)):
     le nombre d'octets qui diffèrent quand la référence n'est qu'un manifeste.
     -> dict(nouveaux, changes [{chemin, octets, bruit, detail}], identiques, a_envoyer [(md5, taille, chemin)], inutiles [chemin], ...)"""
     pack = norm(pack)
-    fichiers = {}
-    for r, _, fs in os.walk(pack):
-        for f in fs:
-            p = norm(os.path.join(r, f))
-            rel = norm(os.path.relpath(p, pack))
-            if rel not in ignorer:
-                fichiers[rel] = p
+    fichiers, tailles = {}, {}
+    for rel, p, t in parcourir(pack):
+        if rel not in ignorer:
+            fichiers[rel], tailles[rel] = p, t
+    produits = {k.lower() for k in fichiers}
     md5_n = md5_liste(fichiers.values())
+    en_ligne.calculer(fichiers)
     R = {"reference": en_ligne.source, "reference_genre": en_ligne.genre(), "fichiers_pack": len(fichiers),
          "fichiers_en_ligne": len(en_ligne.fichiers), "nouveaux": [], "changes": [], "identiques": 0, "a_envoyer": [], "octets_a_envoyer": 0}
     for rel in sorted(fichiers):
         p = fichiers[rel]
         h = md5_n[p]
-        t = os.path.getsize(p)
+        t = tailles[rel]
         if not en_ligne.a(rel):
             R["nouveaux"].append(rel)
         else:
@@ -143,13 +155,12 @@ def delta(pack, en_ligne, autres_copies=(), ignorer=(".eco_cook_map",)):
                         info["detail"] = "changé (%d octets diffèrent, écart de taille %+d)" % (n, dt)
                     break
             else:
-                if rel.lower().endswith(CARTE_EXT) or rel.lower().rsplit(".", 1)[0] + ".umap" in {x.lower() for x in fichiers}:
+                if rel.lower().endswith(CARTE_EXT) or rel.lower().rsplit(".", 1)[0] + ".umap" in produits:
                     info["detail"] = "changé (carte : le cooker change quelques octets à chaque cuisson ; version en ligne absente en local, écart non mesuré)"
             R["changes"].append(info)
         R["a_envoyer"].append((h, t, rel))
         R["octets_a_envoyer"] += t
     # en ligne mais plus produit par cette cuisson : gardé en ligne (superposition), listé
-    produits = {k.lower() for k in fichiers}
     R["en_ligne_non_produits"] = sorted(k for k in en_ligne.fichiers if k.lower() not in produits and k not in ignorer)
     return R
 

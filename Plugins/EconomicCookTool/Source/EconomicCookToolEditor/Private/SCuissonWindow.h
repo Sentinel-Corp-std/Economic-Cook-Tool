@@ -4,8 +4,9 @@
 #include "Widgets/Input/SEditableTextBox.h"
 #include "Widgets/Input/SMultiLineEditableTextBox.h"
 #include "HAL/PlatformProcess.h"
+#include "Containers/Ticker.h"
 
-/** Fenêtre « Cuisson ciblée des maps » : écrit une config JSON puis lance outils/cuisson_map.py en processus séparé. */
+/** Fenêtre « Cuisson ciblée des maps » : écrit une config JSON puis lance Content/Python/cuisson_map.py (du plugin) en processus séparé. */
 class SCuissonWindow : public SCompoundWidget
 {
 public:
@@ -20,7 +21,6 @@ public:
 	/** Capture Slate de cette fenêtre seule (indépendante de ce qui la recouvre à l'écran), PNG. */
 	bool CapturerDansFichier(const FString& Chemin);
 	virtual ~SCuissonWindow() override;
-	virtual void Tick(const FGeometry& AllottedGeometry, const double InCurrentTime, const float InDeltaTime) override;
 
 private:
 	FString RacinePlugin;
@@ -34,12 +34,19 @@ private:
 	void* PipeRead = nullptr;
 	void* PipeWrite = nullptr;
 	FString Journal;
+	/** Octets reçus de Python, pas encore affichés (fin de ligne attendue : un caractère accentué peut arriver coupé en deux). */
+	TArray<uint8> Recu;
+	FTSTicker::FDelegateHandle Minuterie;
 
 	FReply OnAjouterCarteOuverte();
 	FReply OnAjouterSelection();
 	FReply OnLancer(const FString& Action);
 	FReply OnArreter();
-	FString EcrireConfig() const;
+	/** Lit la sortie de Python. Minuterie du moteur et pas Tick de Slate : onglet caché, Slate ne tourne plus, le tuyau se remplit et la cuisson se bloque. */
+	bool LireSortie(float);
+	void AfficherRecu(bool bTout);
+	/** Part de la config existante : ses réglages absents de la fenêtre (cuits_repris, prerequis…) sont gardés et rendus dans HorsFenetre. */
+	FString EcrireConfig(TArray<FString>& HorsFenetre) const;
 	FString Python() const;
 	static TArray<FString> Lignes(const TSharedPtr<SMultiLineEditableTextBox>& T);
 	TSharedRef<SWidget> Ligne(const FString& Titre, const TSharedPtr<SEditableTextBox>& T, const FString& Aide);

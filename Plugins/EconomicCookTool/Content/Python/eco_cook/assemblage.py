@@ -4,19 +4,21 @@ Atomique : tout est écrit dans `<pack>.tmp_eco` ; l'ancien pack n'est touché q
 un seul gardé). Un échec ou Ctrl+C laisse l'ancien pack intact et supprime le dossier temporaire."""
 import json
 import os
+import re
 import shutil
+import stat
+import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 
-from . import cles as cles_mod, config, duree, enligne, repris, toml_assets, ue
-from .chemins import EXT_CUIT, Montages, lire_taille_cuite, norm, octets_lisibles
-
-import re
-from . import analyse as analyse_mod
+from . import analyse as analyse_mod, cles as cles_mod, config, duree, enligne, repris, toml_assets, ue
+from .chemins import EXT_CUIT, norm, octets_lisibles, parcourir
 
 _RE_PLUGIN_CUIT = re.compile(r"(?:^|/)Plugins/(?:[^/]+/)*?([^/]+)/Content(?:/|$)")
 MARQUEUR = ".eco_cook_map"
 SUFFIXE_TMP = ".tmp_eco"
 SUFFIXE_PRECEDENT = ".precedent"
+SUFFIXE_BASCULE = ".bascule_eco"
 _BLOC = 4 << 20
 
 
@@ -70,15 +72,6 @@ def fichiers_citant(chemins, noms):
     return out
 
 
-def _arbre(d):
-    out = {}
-    for r, _, fs in os.walk(d):
-        for f in fs:
-            p = norm(os.path.join(r, f))
-            out[norm(os.path.relpath(p, d))] = p
-    return out
-
-
 def _sources_pack(cfg, mnt, dossier_cuit_lot):
     """[(dossier_cuit_absolu, prefixe_dans_pack, libelle)] pour les dossiers du pack + plugins moteur inclus."""
     L = []
@@ -95,6 +88,15 @@ def _sources_pack(cfg, mnt, dossier_cuit_lot):
     return L
 
 
+def _poser(src, dst, stats, dossiers):
+    """Relie `src` sous `dst` en créant le dossier une seule fois (`dossiers` : ceux déjà créés)."""
+    d = os.path.dirname(dst)
+    if d not in dossiers:
+        os.makedirs(d, exist_ok=True)
+        dossiers.add(d)
+    _lier_ou_copier(src, dst, stats)
+
+
 def _lier_ou_copier(src, dst, stats):
     """Lien dur (instantané, 0 octet de plus) ; copie si autre volume ou erreur. Les deux noms sont indépendants : supprimer l'un laisse l'autre."""
     try:
@@ -107,16 +109,59 @@ def _lier_ou_copier(src, dst, stats):
 
 def _supprimer_dossier(d):
     def _ro(fonction, chemin, _i):
-        import stat
         os.chmod(chemin, stat.S_IWRITE)
         fonction(chemin)
     if not os.path.exists(d):
         return
-    import sys
     if sys.version_info >= (3, 12):
         shutil.rmtree(d, onexc=lambda f, p, e: _ro(f, p, e))
     else:
         shutil.rmtree(d, onerror=_ro)
+
+
+def _renommer(a, b, essais=8):
+    """os.replace, réessayé 2 s : sous Windows un antivirus ou l'indexeur tient parfois un fichier un court instant."""
+    for i in range(essais):
+        try:
+            return os.replace(a, b)
+        except PermissionError:
+            if i == essais - 1:
+                raise
+            time.sleep(0.25)
+
+
+def _basculer(tmp, pack, precedent, bascule):
+    """tmp -> pack, ancien pack -> .precedent. L'ancien .precedent n'est supprimé qu'une fois le nouveau pack en place.
+    -> (un précédent existe, alerte ou None)"""
+    if not os.path.exists(pack):
+        _renommer(tmp, pack)
+        return False, None
+    try:
+        _renommer(pack, bascule)
+    except OSError as e:
+        raise SystemExit("le pack %s est utilisé par un autre programme (serveur nanos, jeu, explorateur) : le fermer, puis lancer « assembler » "
+                         "(la cuisson est gardée, rien n'a été perdu) [%s]" % (pack, e))
+    try:
+        _renommer(tmp, pack)
+    except BaseException:
+        _renommer(bascule, pack)
+        raise
+    try:
+        _supprimer_dossier(precedent)
+        _renommer(bascule, precedent)
+    except OSError as e:
+        return True, "l'ancien .precedent est utilisé par un autre programme : le pack remplacé reste sous %s (rangé à la prochaine cuisson) [%s]" % (bascule, e)
+    return True, None
+
+
+def _reprendre_bascule(pack, precedent, bascule):
+    """Bascule interrompue net (coupure, processus tué) : le pack mis de côté revient à sa place, ou devient le .precedent."""
+    if os.path.exists(bascule):
+        if os.path.exists(pack):
+            _supprimer_dossier(precedent)
+            _renommer(bascule, precedent)
+        else:
+            _renommer(bascule, pack)
 
 
 def assembler(cfg, mnt, cuisson, analyse, dossier_travail):
@@ -125,12 +170,14 @@ def assembler(cfg, mnt, cuisson, analyse, dossier_travail):
     pack = sortie + "/" + cfg["nom_pack"]
     tmp = pack + SUFFIXE_TMP
     precedent = pack + SUFFIXE_PRECEDENT
+    bascule = pack + SUFFIXE_BASCULE
     if cfg["ancien_pack"] and os.path.realpath(pack).lower() == os.path.realpath(cfg["ancien_pack"]).lower():
         raise SystemExit("refus : le nouveau pack serait écrit PAR-DESSUS l'ancien (%s)" % pack)
     if os.path.exists(pack) and not os.path.exists(pack + "/" + MARQUEUR):
         raise SystemExit("refus : %s existe et n'a pas été créé par cet outil (pas de %s)" % (pack, MARQUEUR))
     if os.path.exists(precedent) and not os.path.exists(precedent + "/" + MARQUEUR):
         raise SystemExit("refus : %s existe et n'a pas été créé par cet outil (pas de %s)" % (precedent, MARQUEUR))
+    _reprendre_bascule(pack, precedent, bascule)
     if os.path.exists(tmp):
         if not os.path.exists(tmp + "/" + MARQUEUR):
             raise SystemExit("refus : %s existe et n'a pas été créé par cet outil (pas de %s)" % (tmp, MARQUEUR))
@@ -142,26 +189,18 @@ def assembler(cfg, mnt, cuisson, analyse, dossier_travail):
         with duree.etape("assemblage"):
             R = _assembler_dans(cfg, mnt, cuisson, analyse, dossier_travail, tmp, pack)
         # --- tous les contrôles sont passés : on bascule (ancien -> .precedent, tmp -> pack)
-        a_restaurer = False
-        if os.path.exists(pack):
-            _supprimer_dossier(precedent)
-            os.replace(pack, precedent)
-            a_restaurer = True
-        try:
-            os.replace(tmp, pack)
-        except BaseException:
-            if a_restaurer and not os.path.exists(pack):
-                os.replace(precedent, pack)
-            raise
+        remplace, alerte = _basculer(tmp, pack, precedent, bascule)
+        if alerte:
+            R["alertes"].append(alerte)
         R["pack"] = pack
-        R["pack_precedent"] = precedent if a_restaurer else None
+        R["pack_precedent"] = (bascule if alerte else precedent) if remplace else None
     except BaseException:
         _supprimer_dossier(tmp)          # y compris Ctrl+C : l'ancien pack n'a pas bougé
         raise
     with duree.etape("assemblage : taille du pack", afficher=False):
-        arbre = _arbre(pack)
-        R["pack_octets"] = sum(os.path.getsize(p) for p in arbre.values())
-        R["pack_fichiers"] = len(arbre)
+        tailles = [t for _rel, _p, t in parcourir(pack)]
+        R["pack_octets"] = sum(tailles)
+        R["pack_fichiers"] = len(tailles)
     with open(dossier_travail + "/assemblage.json", "w", encoding="utf-8") as f:
         json.dump(R, f, indent=1, ensure_ascii=False)
     return R
@@ -227,40 +266,39 @@ def _assembler_dans(cfg, mnt, cuisson, analyse, dossier_travail, pack, pack_fina
     vus = {}
     hors = {}
     plugins_cuits = {}
+    dossiers = set()
+    archives = []
+    moteur_vides = set(cfg["moteur_inclus"])
     with duree.etape("assemblage : fichiers cuits (liens durs)"):
         for lot in cuisson["lots"]:
-            for src, pref, libelle in _sources_pack(cfg, mnt, lot["sortie"]):
-                if not src or not os.path.isdir(src):
-                    if libelle in cfg["moteur_inclus"]:
-                        R["alertes"].append("plugin moteur %s : rien de cuit dans le lot %d" % (libelle, lot["lot"]))
+            base = norm(lot["sortie"]).rstrip("/")
+            sources = [(norm(s)[len(base) + 1:].lower() + "/", pref, lib) for s, pref, lib in _sources_pack(cfg, mnt, base) if s]
+            for rel, p, octets in parcourir(base):
+                if rel.endswith(".ushaderbytecode"):
+                    archives.append(rel)
+                if not rel.endswith(EXT_CUIT):
                     continue
-                for rel, p in _arbre(src).items():
-                    if not rel.endswith(EXT_CUIT):
-                        continue
-                    dst = pref + "/" + rel
-                    t = os.path.getsize(p)
-                    if dst in vus:
-                        if vus[dst] != t:
-                            R["alertes"].append("fichier cuit différent entre deux lots : " + dst)
-                        continue
-                    vus[dst] = t
-                    q = pack + "/" + dst
-                    os.makedirs(os.path.dirname(q), exist_ok=True)
-                    _lier_ou_copier(p, q, stats)
-            # ce que le cooker a produit hors des dossiers du pack (information)
-            gardes = {os.path.normcase(s[0]) for s in _sources_pack(cfg, mnt, lot["sortie"]) if s[0]}
-            for r, ds, fs in os.walk(lot["sortie"]):
-                if os.path.normcase(norm(r)) in gardes:
-                    ds[:] = []
+                trouve = next(((len(pre), pref, lib) for pre, pref, lib in sources if rel.lower().startswith(pre)), None)
+                if trouve is None:
+                    # ce que le cooker a produit hors des dossiers du pack (information)
+                    dossier = rel.rpartition("/")[0]
+                    k = "/".join(dossier.split("/")[:5])
+                    hors[k] = hors.get(k, 0) + octets
+                    m = _RE_PLUGIN_CUIT.search(dossier)
+                    if m and rel.endswith((".uasset", ".umap")):
+                        plugins_cuits[m.group(1)] = plugins_cuits.get(m.group(1), 0) + 1
                     continue
-                rel = norm(os.path.relpath(r, lot["sortie"]))
-                m = _RE_PLUGIN_CUIT.search(rel)
-                for f in fs:
-                    if f.endswith(EXT_CUIT):
-                        k = "/".join(rel.split("/")[:5])
-                        hors[k] = hors.get(k, 0) + os.path.getsize(os.path.join(r, f))
-                        if m and f.endswith((".uasset", ".umap")):
-                            plugins_cuits[m.group(1)] = plugins_cuits.get(m.group(1), 0) + 1
+                n, pref, libelle = trouve
+                moteur_vides.discard(libelle)
+                dst = pref + "/" + rel[n:]
+                if dst in vus:
+                    if vus[dst] != octets:
+                        R["alertes"].append("fichier cuit différent entre deux lots : " + dst)
+                    continue
+                vus[dst] = octets
+                _poser(p, pack + "/" + dst, stats, dossiers)
+    for libelle in sorted(moteur_vides):
+        R["alertes"].append("plugin moteur %s : rien de cuit" % libelle)
     # ---- 1 bis. fichiers déjà cuits sans source (cuits_repris) : fermeture des imports à partir des clés et des paquets cuits qui les
     # importent, reliée telle quelle sous son montage ; un fichier cuit par l'outil l'emporte
     repris_vus = {}
@@ -279,9 +317,7 @@ def _assembler_dans(cfg, mnt, cuisson, analyse, dossier_travail, pack, pack_fina
                 if dst in vus:
                     conflits.append(dst)
                     continue
-                q = pack + "/" + dst
-                os.makedirs(os.path.dirname(q), exist_ok=True)
-                _lier_ou_copier(p, q, stats)
+                _poser(p, pack + "/" + dst, stats, dossiers)
                 repris_vus[dst] = os.path.getsize(p)
             if conflits:
                 R["alertes"].append("cuits repris : %d fichier(s) aussi produits par la cuisson : la version cuite l'emporte (ex. %s)" % (len(conflits), conflits[:3]))
@@ -299,6 +335,9 @@ def _assembler_dans(cfg, mnt, cuisson, analyse, dossier_travail, pack, pack_fina
         print("  cuits repris : %d paquets (%d fichiers, %s) sous %s, depuis %s ; %d paquets des sources ignorés (hors fermeture)" % (
             len(F["paquets"]), len(repris_vus), octets_lisibles(sum(repris_vus.values())), ", ".join(repris.montages(cfg)),
             ", ".join("%s : %d" % (os.path.basename(k.rstrip("/")) or k, v) for k, v in par_source.items()), len(F["ignores"])), flush=True)
+    if not vus and not repris_vus:
+        raise SystemExit("le pack serait VIDE : aucun fichier cuit dans %s (vérifier les dossiers du pack et « plugin ») ; cuit ailleurs : %s" % (
+            ", ".join(cfg["dossiers_pack"]), ", ".join(sorted(hors, key=hors.get, reverse=True)[:5]) or "rien"))
     R["fichiers"] = len(vus) + len(repris_vus)
     R["octets"] = sum(vus.values()) + sum(repris_vus.values())
     R["liens_durs"] = stats["liens"]
@@ -327,7 +366,6 @@ def _assembler_dans(cfg, mnt, cuisson, analyse, dossier_travail, pack, pack_fina
 
     # ---- 2. garde-fou shaders
     with duree.etape("assemblage : contrôle des shaders"):
-        archives = [r for lot in cuisson["lots"] for r in _arbre(lot["sortie"]) if r.endswith(".ushaderbytecode")]
         R["archives_shader"] = archives
         if archives:
             raise SystemExit("garde-fou : %d fichier(s) .ushaderbytecode séparés (bShareMaterialShaderCode ?) : %s" % (len(archives), archives[:3]))
@@ -366,12 +404,10 @@ def _assembler_dans(cfg, mnt, cuisson, analyse, dossier_travail, pack, pack_fina
     mont_repris = {m.lower() for m in repris.montages(cfg)}
 
     def dans_pack_ou_repris(q):
-        return config.dans_pack(cfg, q) or (q.strip("/").split("/")[0 if cfg["plugin"] else 1].lower() in mont_repris)
+        return config.dans_pack(cfg, q) or repris.montage_de(q, cfg["plugin"]) in mont_repris
 
     def cle_fichier(chemin):
-        # `chemin` d'Assets.toml : plugin -> Plug/sous/Asset ; /Game -> Dossier/sous/Asset  => chemin relatif dans le pack, sans extension
-        parts = chemin.split("/")
-        return (parts[0] + "/Content/" + "/".join(parts[1:])) if cfg["plugin"] else chemin
+        return config.fichier_du_chemin(cfg, chemin)
 
     def fichier_present(chemin):
         return cle_fichier(chemin).lower() in existe_pack
@@ -384,13 +420,16 @@ def _assembler_dans(cfg, mnt, cuisson, analyse, dossier_travail, pack, pack_fina
         def en_ligne(chemin):
             k = cle_fichier(chemin)
             return ref_en_ligne.a(k + ".uasset") or ref_en_ligne.a(k + ".umap")
-    reference = toml_assets.lire(cfg["_toml_reference"])["entrees"] if cfg.get("_toml_reference") else {}
+    toml_ref = toml_assets.lire(cfg["_toml_reference"]) if cfg.get("_toml_reference") else {"entrees": {}, "lignes": [], "unreal_folders": []}
+    reference = toml_ref["entrees"]
+    if toml_ref.get("doublons"):
+        R["alertes"].append("référence : clé écrite deux fois dans la même section, seule la dernière est gardée : " + ", ".join(sorted(set(toml_ref["doublons"]))))
     lua_r = analyse.get("lua") or {}
     entrees, rapport_cles = cles_mod.planifier(
         reference, cfg["plugin"], fichier_present, en_ligne=en_ligne, dans_pack=dans_pack_ou_repris,
         source_existe=lambda q: bool(mnt.fichier_source(q)), lua_resolues=[r for r in lua_r.get("resolues", []) if "chemin" in r],
         lua_neuves=lua_r.get("neuves", []), liste_blanche=analyse.get("liste_blanche", []), cartes=cfg["maps"],
-        classes=analyse.get("classes", {}), montages_repris=repris.montages(cfg))
+        classes=analyse.get("classes", {}), montages_repris=repris.montages(cfg), lignes=toml_ref["lignes"])
     rapport_cles["reference_toml"] = cfg.get("_toml_reference", "")
     for c in rapport_cles["collisions"]:
         R["alertes"].append("COLLISION de clé : " + c)
@@ -401,7 +440,7 @@ def _assembler_dans(cfg, mnt, cuisson, analyse, dossier_travail, pack, pack_fina
     dossiers_toml += [m for m in repris.montages(cfg) if m.lower() not in {x.lower() for x in dossiers_toml}]
     if ref_en_ligne is not None and cfg.get("_toml_reference"):
         # superposition : les dossiers déjà montés en ligne le restent (sinon les fichiers gardés en ligne ne seraient plus montés)
-        ref_dossiers = toml_assets.lire(cfg["_toml_reference"])["unreal_folders"]
+        ref_dossiers = toml_ref["unreal_folders"]
         dossiers_toml = ref_dossiers + [d for d in dossiers_toml if d.lower() not in {x.lower() for x in ref_dossiers}]
     version = cfg["version_pack"] or "0.0.1"
     if not version.endswith("-cible"):
@@ -412,7 +451,7 @@ def _assembler_dans(cfg, mnt, cuisson, analyse, dossier_travail, pack, pack_fina
 
     # ---- 4. contrôle des clés (fichier présent, ou en ligne en superposition) sur le toml écrit
     nouveau = toml_assets.lire(pack + "/Assets.toml")
-    manque = [c for c, (s, b, ch) in nouveau["entrees"].items() if not fichier_present(ch) and not (en_ligne and en_ligne(ch))]
+    manque = [c for c, _s, _b, ch in nouveau["lignes"] if not fichier_present(ch) and not (en_ligne and en_ligne(ch))]
     if reference:
         rapport_cles["diff_reference"] = cles_mod.diff(reference, nouveau["entrees"])
     R["cles_sans_fichier"] = manque
@@ -438,7 +477,8 @@ def _assembler_dans(cfg, mnt, cuisson, analyse, dossier_travail, pack, pack_fina
             if os.path.isdir(pack_final + SUFFIXE_PRECEDENT):
                 autres.append(pack_final + SUFFIXE_PRECEDENT)
             D = enligne.delta(pack, ref_en_ligne, autres)
-            gardes = {cle_fichier(reference[c][2]).lower() for c in rapport_cles["gardees_en_ligne"] if c in reference}
+            en_ligne_seul = set(rapport_cles["gardees_en_ligne"])
+            gardes = {cle_fichier(ch).lower() for c, _s, _b, ch in toml_ref["lignes"] if c in en_ligne_seul}
             D["en_ligne_non_produits_cites_par_une_cle"] = [x for x in D["en_ligne_non_produits"] if x.lower().rsplit(".", 1)[0] in gardes]
             D["octets_a_envoyer_lisible"] = octets_lisibles(D["octets_a_envoyer"])
             R["superposition"] = D

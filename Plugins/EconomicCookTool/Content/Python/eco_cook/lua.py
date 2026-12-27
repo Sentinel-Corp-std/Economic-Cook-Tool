@@ -15,7 +15,7 @@ from . import toml_assets
 from .chemins import norm
 
 CLE = re.compile(r"""["']([A-Za-z0-9_\-]+)::([A-Za-z0-9_\-\.]+)["']""")
-EXT = (".lua", ".toml", ".json", ".js")
+EXT = (".lua", ".toml", ".json", ".js", ".html", ".htm", ".css")
 IGNORER = ("node_modules", ".git")
 
 _ID = r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*"
@@ -30,7 +30,19 @@ CONCAT_CLE = re.compile(r"(" + _ID + r"|([\"'])[A-Za-z0-9_\-]+\2)\s*\.\.\s*([\"'
 # PREFIXE .. "::" .. "Cle"
 CONCAT_CLE2 = re.compile(r"(" + _ID + r"|([\"'])[A-Za-z0-9_\-]+\2)\s*\.\.\s*([\"'])::\3\s*\.\.\s*([\"'])(" + _NOM_CLE + r")\4(?!\s*\.\.)")
 # toute forme de concaténation autour de "::" (signalée si rien ne l'a résolue)
+# "pack::Debut_" .. x : la chaîne n'est que le DÉBUT d'une clé
+PREFIXE = re.compile(r"([\"'])([A-Za-z0-9_\-]+)::(" + _NOM_CLE + r")\1\s*\.\.")
+# "Nom::" .. x : le pack est écrit en toutes lettres (ou ce n'est pas un pack : "Ability::" .. id est un nom d'événement)
+PACK_LITTERAL = re.compile(r"([\"'])([A-Za-z0-9_\-]+)::\1\s*\.\.")
+# n'importe quelle affectation : une 2e valeur, même calculée, interdit de se fier à la 1re
+AFFECT_AUTRE = re.compile(r"^\s*(?:local\s+)?(" + _ID + r")\s*(?:<\w+>\s*)?=(?!=)")
 TOUTE_CONCAT = re.compile(r"""\.\.\s*["']::|["'][A-Za-z0-9_\-]*::["']\s*\.\.""")
+
+
+_INTERESSANT = re.compile(r"--|[\"'\[]")
+_OUVRE_COMMENTAIRE = re.compile(r"--\[(=*)\[")
+_OUVRE_TEXTE = re.compile(r"\[(=*)\[")
+_PAS_RETOUR = re.compile(r"[^\n]")
 
 
 def sans_commentaires_lua(t):
@@ -38,16 +50,22 @@ def sans_commentaires_lua(t):
     Les chaînes ("...", '...', [[...]], [==[...]==]) sont respectées."""
     out, i, n = [], 0, len(t)
     while i < n:
+        s = _INTERESSANT.search(t, i)              # saute d'un coup jusqu'au prochain commentaire, texte ou crochet
+        if not s:
+            out.append(t[i:])
+            break
+        out.append(t[i:s.start()])
+        i = s.start()
         c = t[i]
-        if c == "-" and t.startswith("--", i):
-            m = re.match(r"--\[(=*)\[", t[i:])
+        if c == "-":
+            m = _OUVRE_COMMENTAIRE.match(t, i)
             if m:
                 fin = t.find("]" + m.group(1) + "]", i + len(m.group(0)))
                 fin = n if fin < 0 else fin + len(m.group(1)) + 2
             else:
                 fin = t.find("\n", i)
                 fin = n if fin < 0 else fin
-            out.append(re.sub(r"[^\n]", " ", t[i:fin]))
+            out.append(_PAS_RETOUR.sub(" ", t[i:fin]))
             i = fin
             continue
         if c in "\"'":
@@ -58,7 +76,7 @@ def sans_commentaires_lua(t):
             i = j + 1
             continue
         if c == "[":
-            m = re.match(r"\[(=*)\[", t[i:])
+            m = _OUVRE_TEXTE.match(t, i)
             if m:
                 fin = t.find("]" + m.group(1) + "]", i + len(m.group(0)))
                 fin = n if fin < 0 else fin + len(m.group(1)) + 2
@@ -78,6 +96,10 @@ def _valeurs_fichier(lignes):
         if m:
             v = ("lit", m.group(3)) if m.group(2) else ("nom", m.group(4))
             aff.setdefault(m.group(1), []).append(v)
+            continue
+        m = AFFECT_AUTRE.match(ligne)
+        if m:
+            aff.setdefault(m.group(1), []).append(("autre", None))
     return aff
 
 
@@ -89,10 +111,12 @@ def _resoudre_prefixe(expr, aff, prof=0):
     if not v or len(v) != 1 or prof > 4:
         return None
     genre, val = v[0]
+    if genre == "autre":
+        return None
     return val if genre == "lit" else _resoudre_prefixe(val, aff, prof + 1)
 
 
-def _scanner_lua(texte, rel, cles, concat_res, concat_non, enveloppes_vues):
+def _scanner_lua(texte, rel, cles, concat_res, concat_non, enveloppes_vues, prefixes, packs_litteraux):
     lignes = sans_commentaires_lua(texte).splitlines()
     aff = _valeurs_fichier(lignes)
     env = {}
@@ -107,7 +131,14 @@ def _scanner_lua(texte, rel, cles, concat_res, concat_non, enveloppes_vues):
     for i, ligne in enumerate(lignes, 1):
         src = "%s:%d" % (rel, i)
         couvert = []
+        if "::" not in ligne and not (appel and "(" in ligne):
+            continue
+        for m in PREFIXE.finditer(ligne):
+            prefixes.setdefault((m.group(2), m.group(3)), []).append(src)
+            couvert.append(m.span())
         for m in CLE.finditer(ligne):
+            if any(a <= m.start() < b for a, b in couvert):
+                continue
             cles.setdefault((m.group(1), m.group(2)), []).append(src)
             couvert.append(m.span())
         couvert += [m.span() for m in ENVELOPPE.finditer(ligne)]     # la définition d'une enveloppe n'est pas une citation
@@ -134,14 +165,21 @@ def _scanner_lua(texte, rel, cles, concat_res, concat_non, enveloppes_vues):
                     concat_non.append((rel, i, ligne.strip()[:160], "appel %s(%s) non résolu" % (m.group(1), m.group(2)[:40])))
         for m in TOUTE_CONCAT.finditer(ligne):
             if not any(a <= m.start() < b for a, b in couvert):
+                lit = PACK_LITTERAL.search(ligne)
+                dernier = [x for x in TOUTE_CONCAT.finditer(ligne)][-1]
+                if lit and lit.start() <= m.start() and not re.search(r"[,;={}]", ligne[lit.end():dernier.start()]):   # une seule et même chaîne
+                    packs_litteraux[(rel, i)] = lit.group(2)
                 concat_non.append((rel, i, ligne.strip()[:160], "concaténation"))
                 break
 
 
 def scanner(dossier_packages):
     """-> {'cles': {(pack, cle): [src]}  (littérales), 'cles_concat': {(pack, cle): [src]} (résolues par concaténation),
-           'concat': [(fichier, ligne, texte, raison)] (non résolues), 'enveloppes': [...], 'fichiers': n}"""
+           'concat': [(fichier, ligne, texte, raison)] (non résolues), 'enveloppes': [...], 'fichiers': n,
+           'prefixes': {(pack, début de clé): [src]}  ("pack::Debut_" .. x),
+           'packs_litteraux': {(fichier, ligne): nom} (concaténation non résolue dont le nom avant « :: » est écrit en toutes lettres)}"""
     cles, concat_res, concat_non, envs, n = {}, {}, [], [], 0
+    prefixes, litteraux = {}, {}
     for d, sous, fs in os.walk(dossier_packages):
         sous[:] = sorted(s for s in sous if s not in IGNORER)
         for f in sorted(fs):
@@ -156,12 +194,15 @@ def scanner(dossier_packages):
             n += 1
             rel = os.path.relpath(p, dossier_packages).replace("\\", "/")
             if f.endswith(".lua"):
-                _scanner_lua(t, rel, cles, concat_res, concat_non, envs)
+                _scanner_lua(t, rel, cles, concat_res, concat_non, envs, prefixes, litteraux)
                 continue
             for i, ligne in enumerate(t.splitlines(), 1):
+                if "::" not in ligne:
+                    continue
                 for m in CLE.finditer(ligne):
                     cles.setdefault((m.group(1), m.group(2)), []).append("%s:%d" % (rel, i))
-    return {"cles": cles, "cles_concat": concat_res, "concat": concat_non, "enveloppes": envs, "fichiers": n}
+    return {"cles": cles, "cles_concat": concat_res, "concat": concat_non, "enveloppes": envs, "fichiers": n,
+            "prefixes": prefixes, "packs_litteraux": litteraux}
 
 
 def resoudre(releve, packs, mounts_pack_cible=None):
@@ -169,13 +210,23 @@ def resoudre(releve, packs, mounts_pack_cible=None):
 
     -> {'resolues': [{'pack','cle','section','paquet','sources','origine'}], 'inconnues': [(pack, cle, sources)],
         'inconnues_detail': [{'pack','cle','sources','origine'}], 'packs_absents': {pack: n}}
-    (nanos-world et autres packs natifs : comptés, non résolus). origine = 'littérale' ou 'concaténation'."""
+    (nanos-world et autres packs natifs : comptés, non résolus). origine = 'littérale' ou 'concaténation'.
+    'prefixes' : [{'pack','prefixe','sources','cles'}] des débuts de clé `"pack::Debut_" .. x` visant un pack connu : jamais deviné, la liste
+    des clés possibles est donnée pour être signalée. Un début qui est aussi une clé entière compte en plus comme une citation."""
     toutes = {}
     for (pack, cle), src in releve["cles"].items():
         toutes.setdefault((pack, cle), {"sources": [], "origine": "littérale"})["sources"] += src
     for (pack, cle), src in releve.get("cles_concat", {}).items():
         e = toutes.setdefault((pack, cle), {"sources": [], "origine": "concaténation"})
         e["sources"] += src
+    prefixes = []
+    for (pack, deb), src in sorted(releve.get("prefixes", {}).items()):
+        info = packs.get(pack)
+        if not info:
+            continue
+        if deb in info["entrees"]:
+            toutes.setdefault((pack, deb), {"sources": [], "origine": "littérale"})["sources"] += src
+        prefixes.append({"pack": pack, "prefixe": deb, "sources": src[:5], "cles": sorted(c for c in info["entrees"] if c.startswith(deb))})
     res, inc, inc_d, absents = [], [], [], {}
     for (pack, cle), e in sorted(toutes.items()):
         src = e["sources"]
@@ -188,7 +239,7 @@ def resoudre(releve, packs, mounts_pack_cible=None):
             inc.append((pack, cle, src[:3]))
             inc_d.append({"pack": pack, "cle": cle, "sources": src[:5], "origine": e["origine"]})
             continue
-        section, brut, chemin = ent
-        res.append({"pack": pack, "cle": cle, "section": section, "brut": brut, "chemin": chemin, "origine": e["origine"],
-                    "paquet": toml_assets.chemin_vers_paquet(chemin, info["plugin"]), "sources": src[:5]})
-    return {"resolues": res, "inconnues": inc, "inconnues_detail": inc_d, "packs_absents": absents}
+        for section, brut, chemin in [ent] + info.get("homonymes", {}).get(cle, []):     # même clé dans deux sections : les deux assets
+            res.append({"pack": pack, "cle": cle, "section": section, "brut": brut, "chemin": chemin, "origine": e["origine"],
+                        "paquet": toml_assets.chemin_vers_paquet(chemin, info["plugin"]), "sources": src[:5]})
+    return {"resolues": res, "inconnues": inc, "inconnues_detail": inc_d, "packs_absents": absents, "prefixes": prefixes}

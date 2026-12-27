@@ -50,7 +50,7 @@ def _valeur(chemin):
 
 
 def planifier(reference, plugin, present, en_ligne=None, dans_pack=None, source_existe=None, lua_resolues=(), lua_neuves=(),
-              liste_blanche=(), cartes=(), classes=None, montages_repris=()):
+              liste_blanche=(), cartes=(), classes=None, montages_repris=(), lignes=None):
     """Calcule les entrées de l'Assets.toml.
 
     reference     : {cle: (section, brut, chemin)} (toml_assets.lire(...)['entrees']) ou {}
@@ -62,19 +62,26 @@ def planifier(reference, plugin, present, en_ligne=None, dans_pack=None, source_
     lua_neuves    : [{'cle','paquet','sources'}]   (clé citée pour ce pack, inconnue des références, asset trouvé dans le projet)
     liste_blanche : [paquet]   cartes : [paquet]   classes : {paquet: classe}
     montages_repris : montages des fichiers cuits repris sans source (raison de retrait propre)
+    lignes        : [(cle, section, brut, chemin)] de la référence, clés en double de deux sections comprises ; défaut : d'après `reference`
     -> (entrees {section: [(cle, brut)]}, rapport)"""
     classes = classes or {}
     dans_pack = dans_pack or (lambda p: True)
+    if lignes is None:
+        lignes = [(c,) + tuple(v) for c, v in reference.items()]
     entrees = {s: [] for s in toml_assets.SECTIONS}
     par_cle = {}                     # cle -> chemin (minuscules)
+    posees = set()                   # (cle, chemin minuscule) : une clé peut désigner deux assets dans deux sections
     par_chemin = {}                  # chemin minuscule -> cle
     R = {"gardees": 0, "gardees_en_ligne": [], "retirees": [], "retirees_detail": [], "ajoutees_lua": 0, "ajoutees_cartes": 0,
          "ajoutees": {"lua": [], "lua_neuves": [], "liste_blanche": [], "cartes": []}, "citees_lua_deja_la": 0,
-         "collisions": [], "sections_devinees": [], "doublons": [], "reference": len(reference)}
+         "collisions": [], "sections_devinees": [], "doublons": [], "reference": len(lignes), "homonymes": 0}
 
     def poser(cle, section, brut, chemin):
-        entrees[section].append((cle, brut))
+        entrees.setdefault(section, []).append((cle, brut))
+        if cle in par_cle:
+            R["homonymes"] += 1
         par_cle[cle] = chemin.lower()
+        posees.add((cle, chemin.lower()))
         par_chemin.setdefault(chemin.lower(), cle)
 
     def retirer(cle, chemin, raison, origine="référence"):
@@ -83,7 +90,8 @@ def planifier(reference, plugin, present, en_ligne=None, dans_pack=None, source_
 
     def raison_absent(chemin):
         pq = toml_assets.chemin_vers_paquet(chemin, plugin)
-        if pq.strip("/").split("/")[0 if plugin else 1].lower() in {m.lower() for m in montages_repris}:
+        parts = pq.strip("/").split("/")
+        if parts[min(0 if plugin else 1, len(parts) - 1)].lower() in {m.lower() for m in montages_repris}:
             return "montage des cuits repris, fichier absent des dossiers repris"
         if not dans_pack(pq):
             return "hors des dossiers du pack"
@@ -92,7 +100,7 @@ def planifier(reference, plugin, present, en_ligne=None, dans_pack=None, source_
         return "fichier non cuit (hors de cette cuisson)"
 
     # 1. référence
-    for cle, (section, brut, chemin) in reference.items():
+    for cle, section, brut, chemin in lignes:
         if present(chemin):
             poser(cle, section, brut, chemin)
             R["gardees"] += 1
@@ -120,7 +128,7 @@ def planifier(reference, plugin, present, en_ligne=None, dans_pack=None, source_
             continue
         cle, chemin = r["cle"], r["chemin"]
         if cle in par_cle:
-            if par_cle[cle] == chemin.lower():
+            if (cle, chemin.lower()) in posees:
                 R["citees_lua_deja_la"] += 1
             else:
                 R["doublons"].append(cle)
@@ -138,7 +146,7 @@ def planifier(reference, plugin, present, en_ligne=None, dans_pack=None, source_
     for n in sorted(lua_neuves, key=lambda n: (n["cle"], n["paquet"])):
         chemin = toml_assets.paquet_vers_chemin(n["paquet"], plugin)
         if n["cle"] in par_cle:
-            if par_cle[n["cle"]] != chemin.lower():
+            if (n["cle"], chemin.lower()) not in posees:
                 R["collisions"].append("Lua cite la clé neuve « %s » (%s) mais elle désigne déjà %s : non ajoutée" % (n["cle"], chemin, par_cle[n["cle"]]))
             continue
         if not present(chemin):
@@ -180,7 +188,7 @@ def planifier(reference, plugin, present, en_ligne=None, dans_pack=None, source_
         poser(cle, "maps", _valeur(chemin), chemin)
         R["ajoutees_cartes"] += 1
         R["ajoutees"]["cartes"].append({"cle": cle, "chemin": chemin})
-    R["total"] = len(par_cle)
+    R["total"] = sum(len(v) for v in entrees.values())
     return entrees, R
 
 

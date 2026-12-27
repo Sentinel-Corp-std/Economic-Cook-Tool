@@ -28,6 +28,7 @@ code Lua les fait apparaître.
 2. **Il lit ton Lua.** Toutes les clés `pack::Asset` citées dans le dossier `Packages/` de ton serveur sont retrouvées, résolues grâce aux
    `Assets.toml` des packs, et ajoutées d'office. Les concaténations simples sont comprises (`PACK .. "::BP_Bateau"`, ou `K("SK_Cape")`
    avec `local function K(nom) return PACK .. "::" .. nom end`) ; les autres (`P.PACK .. "::" .. geste.asset`) sont signalées avec fichier:ligne.
+   Les pages WebUI (`.html`, `.css`, `.js`) et les fichiers `.toml` / `.json` sont lus aussi.
 3. **Il ajoute ta liste blanche** : des assets ou des dossiers entiers que tu veux garder quoi qu'il arrive.
 4. **Il cuit seulement ça** avec le cooker d'Unreal (`-run=Cook -map=… -PACKAGE=…`), par lots, avec les bons réglages pour nanos.
 5. **Il assemble un nouveau pack** au format attendu par nanos, **à côté** de l'ancien, avec un `Assets.toml` complet : les clés de ta référence
@@ -84,13 +85,16 @@ Remplis les champs de haut en bas :
 | **Ancien pack cuit** | Facultatif. Sert à reprendre l'en-tête et les clés de l'`Assets.toml`, à mesurer le « avant » et à comparer les shaders. Jamais modifié. |
 | **Assets.toml de référence** | Facultatif. Un `Assets.toml` seul (ou son dossier), par exemple copié du serveur : source de clés sans pack cuit. |
 | **Superposer au pack en ligne** / **Fichiers en ligne** | Facultatif. Mode delta : garde les clés des fichiers déjà en ligne et liste les seuls fichiers à envoyer (voir plus bas). |
-| **Plugins du moteur** | Les plugins moteur dont le contenu doit partir avec le pack (ex. `Water;Landmass` si ta map a de l'eau). |
+| **Plugins du moteur** | Les plugins moteur dont le contenu doit partir avec le pack (ex. `Water;Landmass` si ta map a de l'eau). Seulement si le pack est un plugin (voir « Bon à savoir »). |
 | **Nom, dossiers du pack, case plugin** | Le nom du nouveau pack, ses `unreal_folders`, et si le contenu vient d'un plugin. |
-| **Sortie / Travail** | Où écrire le pack, et où poser les cuissons intermédiaires (prévois de la place, elles sont supprimées à la fin). |
+| **Sortie / Travail** | Où écrire le pack, et où poser les cuissons intermédiaires (prévois de la place ; elles restent là pour `assembler`, supprime-les avec `nettoyer` quand le pack est bon). |
 
 Puis :
 - **Analyser** : la liste, la taille estimée et les alertes, sans rien cuire (environ une minute) ;
 - **Cuire** : analyse, cuisson, assemblage et rapport. Le journal défile à droite.
+
+La fenêtre garde sa configuration dans `Saved/EconomicCookTool/config.json`. Les réglages qu'elle n'affiche pas (`cuits_repris`, `prerequis`…) y sont
+conservés s'ils y sont, et rappelés au début du journal. Le moteur est toujours celui de l'éditeur ouvert. Fermer l'onglet arrête la cuisson ; le cacher derrière un autre ne la gêne pas.
 
 La fenêtre lance la cuisson dans un processus séparé (`UnrealEditor-Cmd`). Sur une machine juste en mémoire, ferme l'éditeur pendant la cuisson.
 
@@ -100,10 +104,10 @@ Tout ce que fait la fenêtre se fait aussi en ligne de commande, pratique pour u
 
 ```
 python outils/cuisson_map.py analyser --config cfg.json
-python outils/cuisson_map.py cuire    --config cfg.json [--verifier verifier_pack.exe] [--garder] [--reanalyser]
+python outils/cuisson_map.py cuire    --config cfg.json [--verifier verifier_pack.exe] [--reanalyser]
 python outils/cuisson_map.py lua      --config cfg.json     # relevé des clés du Lua seulement, sans Unreal
 python outils/cuisson_map.py assembler --config cfg.json    # refait pack + Assets.toml + rapport depuis la dernière cuisson, sans Unreal
-python outils/cuisson_map.py nettoyer --travail <dossier>   # supprime les cuissons intermédiaires
+python outils/cuisson_map.py nettoyer --config cfg.json     # supprime le dossier de travail et la copie légère (ou --travail <dossier>)
 ```
 
 Exemple de `cfg.json` :
@@ -116,7 +120,6 @@ Exemple de `cfg.json` :
   "lua": "C:/MonServeur/Packages",
   "packs_assets": ["C:/MonServeur/Assets"],
   "nom_pack": "ma-map", "dossiers_pack": ["MonDossier"], "plugin": false,
-  "moteur_inclus": ["Water", "Landmass"],
   "sortie": "D:/cuisson/sortie",
   "travail": "D:/cuisson/travail"
 }
@@ -141,6 +144,8 @@ found » en jeu. L'outil écrit donc l'**union** de quatre sources, dans cet ord
    `particles`, Material → `materials`… le reste dans `others`, comme Forge). La valeur est le chemin du paquet, comme Forge l'écrit :
    `BP_Bateau = "MonDossier/Bateaux/BP_Bateau"`.
 4. **Tes maps** : clé = nom de la map.
+
+**Clé en double.** Deux sections d'un même `Assets.toml` peuvent porter la même clé (`Rain` en particules et en texture) : les deux sont gardées.
 
 **Collisions.** Une clé existante n'est jamais déplacée. Si le nom d'un asset neuf est déjà pris par un autre chemin, il reçoit
 `<Nom>_<DossierParent>`, puis `_2`, `_3`…, en traitant les assets dans l'ordre alphabétique de leur chemin : le résultat est le même d'une
@@ -219,7 +224,8 @@ bin\verifier_pack.exe <dossier_du_pack> --packs <dossier_Assets_du_serveur> [--m
 
 Code de sortie 0 : aucun manquant (lancé par `--verifier`, un défaut fait sortir la commande avec le code 2 et « ÉCHEC : … NE PAS poser ce pack »). Les imports vers le gabarit de base de l'ADK (`ThirdPerson`, `Input`, `Mannequins`…) sont listés
 « hors pack, toléré » plutôt que comptés comme des erreurs (`--tolerer` pour changer la liste). Passe `--verifier bin\verifier_pack.exe` à
-`cuire` pour qu'il tourne automatiquement après l'assemblage.
+`cuire` pour qu'il tourne automatiquement après l'assemblage : il reçoit alors ton moteur, sa version et tous tes `packs_assets`. S'il ne peut pas
+tourner, la commande échoue aussi : un pack non vérifié n'est pas annoncé comme bon.
 
 Le vérificateur ne lit que les références dures : pour une certitude complète, lance aussi un serveur nanos local sur le pack et cherche
 `Invalid` dans son journal.
@@ -237,9 +243,16 @@ Le vérificateur ne lit que les références dures : pour une certitude complèt
 - **Un échec ne casse jamais ton pack précédent.** Le nouveau pack est assemblé dans `<nom>.tmp_eco`, contrôlé (shaders, clés), et seulement
   alors mis en place : l'ancien pack de sortie devient `<nom>.precedent` (un seul est gardé, supprime-le quand tu n'en as plus besoin). Si
   quelque chose échoue ou si tu fais Ctrl+C, le dossier temporaire est effacé et le pack précédent reste tel quel.
+- **Pack ouvert par un serveur ?** Windows refuse alors de le remplacer : l'outil le dit, garde tout, et `assembler` termine le travail en quelques
+  secondes une fois le serveur fermé.
 - **`nettoyer` ne supprime que ce que l'outil a créé.** Le dossier de travail porte un fichier `.eco_cook_travail`, la copie légère un fichier
   `.eco_cook_copie` ; sans eux, `nettoyer` refuse. Il refuse aussi une racine de disque, et un dossier de travail qui est (ou contient) ton
-  projet, le `.uproject`, la sortie ou l'ancien pack.
+  projet, le `.uproject`, la sortie, l'ancien pack ou un dossier cité par ta config, `cuits_repris` compris (donne `--config` pour qu'il les
+  connaisse), un dossier qui contient un pack fini, et un
+  dossier où une cuisson tourne encore.
+- **Un pack est fait SOIT de dossiers de `Content/`, SOIT de plugins**, jamais les deux : c'est une règle de nanos (un seul `is_plugin_content` par
+  pack). Si ta map est dans `Content/` et utilise `Water`, fais un deuxième pack pour `Water` (`"plugin": true, "dossiers_pack": ["Water"]`)
+  et ajoute-le aux prérequis. L'outil te prévient.
 - **Plugin du moteur oublié ?** Deux contrôles. À l'analyse : si une référence dure vise un plugin du moteur (`/Water`, `/Landmass`, `/Niagara`…)
   que ni « Plugins du moteur », ni un pack prérequis ne fournit, ALERTE (« 54 paquets durs de /Water ne seront dans aucun pack : ajouter Water
   aux plugins du moteur ? »). Après la cuisson : si le cooker a cuit du contenu de plugin qu'aucun pack ne fournit, ALERTE quand un fichier du
@@ -248,7 +261,8 @@ Le vérificateur ne lit que les références dures : pour une certitude complèt
   disque rotatif, l'outil te prévient (sans bloquer). Par défaut la fenêtre travaille dans `Saved/EconomicCook` du projet.
 - **Assemblage rapide.** Les fichiers cuits sont reliés au pack par des liens durs (pas de copie, pas de place en plus) ; si le travail et la
   sortie sont sur deux volumes, l'outil copie. Supprimer le dossier de travail ne touche jamais au pack.
-- **Pas d'analyse en double.** « Cuire » reprend l'analyse de la même config si les cartes et les racines n'ont pas changé depuis ;
+- **Pas de cuisson en double.** Quand la liste d'assets demande plusieurs lots, un asset déjà cuit avec un lot précédent n'est pas redemandé.
+- **Pas d'analyse en double.** « Cuire » reprend l'analyse de la même config si aucun des assets trouvés n'a changé depuis ;
   `--reanalyser` force une analyse neuve.
 - **Durée de chaque étape.** Le journal et le rapport donnent le temps de l'analyse, de chaque lot de cuisson, de l'assemblage (copie,
   shaders, clés), du vérificateur et du rapport.

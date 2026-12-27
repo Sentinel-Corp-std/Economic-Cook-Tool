@@ -1,10 +1,13 @@
 """Analyse : ce dont les maps ont besoin (fermeture Asset Registry), liste blanche, Lua, tailles estimées, croisements."""
+import hashlib
 import json
 import os
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 from . import config, duree, toml_assets, ue
-from .chemins import Montages, lire_taille_cuite, norm, octets_lisibles
+from .chemins import Montages, lire_taille_cuite, norm, octets_lisibles, parcourir
 
 SCRIPT_UE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "analyse_ue.py")
 
@@ -16,6 +19,9 @@ def racines_cartes(cfg, mnt):
         if not mnt.fichier_source(m):
             al.append("carte introuvable dans le projet : " + m)
             continue
+        if not config.dans_pack(cfg, m):
+            al.append("CARTE HORS DU PACK : %s n'est dans aucun dossier du pack (%s) : elle serait cuite mais absente du pack ; ajouter son dossier"
+                      % (m, ", ".join(cfg["dossiers_pack"])))
         rac[m] = "carte"
         ext = mnt.acteurs_externes(m)
         for q in ext:
@@ -29,14 +35,16 @@ def fermeture_ue(cfg, mnt, uproject_travail, racines, dossier_travail, classes_d
     os.makedirs(dossier_travail, exist_ok=True)
     if os.path.exists(sor):
         os.remove(sor)
-    json.dump({"racines": sorted(racines), "classes_de": sorted(set(classes_de))}, open(ent, "w", encoding="utf-8"))
+    with open(ent, "w", encoding="utf-8") as f:
+        json.dump({"racines": sorted(racines), "classes_de": sorted(set(classes_de))}, f)
     cmd = [ue.exe_cmd(mnt), uproject_travail, "-run=pythonscript", "-script=" + norm(SCRIPT_UE), "-unattended", "-nopause",
            "-nosplash", "-NullRHI", "-stdout", "-FullStdOutLogOutput"]
     print("analyse : fermeture par l'Asset Registry (%d racines)" % len(racines), flush=True)
     ue.lancer(cmd, dossier_travail + "/analyse_ue.log", env={"ECOCOOK_ENTREE": ent, "ECOCOOK_SORTIE": sor})
     if not os.path.exists(sor):
         raise SystemExit("l'analyse Unreal n'a rien écrit : voir " + dossier_travail + "/analyse_ue.log")
-    return json.load(open(sor, encoding="utf-8"))
+    with open(sor, encoding="utf-8") as f:
+        return json.load(f)
 
 
 def cle_ancien(cfg, paquet):
@@ -49,15 +57,21 @@ def cle_ancien(cfg, paquet):
 
 
 def montages_fournis(cfg, packs):
-    """({racine_minuscule: 'pack'}, {racine_minuscule: 'prérequis'}) : montages que le jeu aura au chargement, hors pack cuit."""
+    """{racine en minuscules: (nom du pack, monté en jeu ?)} : montages que les autres packs, le pack en ligne ou moteur_inclus apportent.
+    Un dossier présent dans plusieurs packs est attribué d'abord à un prérequis (direct ou d'un prérequis) : pas de fausse alerte."""
     packs = packs or {}
-    fournis = {}
-    for m in cfg.get("moteur_inclus", []):
-        fournis["/" + m.lower()] = "moteur_inclus"
-    for nom, info in packs.items():
+    requis = toml_assets.requis_transitifs(cfg.get("prerequis"), packs)
+    fournis = {"/" + m.lower(): ("moteur_inclus", True) for m in cfg.get("moteur_inclus", [])}
+    for nom, info in sorted(packs.items(), key=lambda kv: kv[0].lower() not in requis):
+        if nom == cfg.get("nom_pack"):
+            if not cfg.get("superposer"):       # l'ancienne version de CE pack ne fournit rien : elle sera remplacée
+                continue
+            ok = True                           # superposition : ses dossiers restent montés en ligne
+        else:
+            ok = nom.lower() in requis
         pref = "/" if info.get("plugin") else "/game/"
         for f in info.get("unreal_folders", []):
-            fournis.setdefault((pref + f).lower(), nom)
+            fournis.setdefault((pref + f).lower(), (nom, ok))
     return fournis
 
 
@@ -66,8 +80,6 @@ def plugins_non_fournis(cfg, fermeture, packs):
     moteur_inclus, ni dans les unreal_folders d'un pack des dossiers Assets donnés, ni d'un prérequis.
     -> (alertes, {racine: nb_paquets_durs})"""
     P = fermeture["paquets"]
-    fournis = montages_fournis(cfg, packs)
-    requis = {r.lower() for r in (cfg.get("prerequis") or [])}
     durs = {}
     for nom, info in P.items():
         if nom.startswith(("/Script/", "/Engine/")) or nom == "/Engine" or config.dans_pack(cfg, nom) or not info.get("dur"):
@@ -86,10 +98,8 @@ def plugins_non_fournis(cfg, fermeture, packs):
 
 def alerte_montage(cfg, racine, n, packs, genre="cuits"):
     """Texte d'alerte si le montage `racine` (/Water, /Game/Dossier) n'est fourni par rien (ni moteur_inclus, ni pack prérequis), sinon None."""
-    fournis = montages_fournis(cfg, packs)
-    requis = {r.lower() for r in (cfg.get("prerequis") or [])}
-    four = fournis.get(racine.lower())
-    if four == "moteur_inclus" or (four and four.lower() in requis):
+    four, ok = montages_fournis(cfg, packs).get(racine.lower(), (None, False))
+    if ok:
         return None
     court = racine.rsplit("/", 1)[-1]
     if four:
@@ -187,35 +197,39 @@ def croisements(cfg, retirees, dossiers_assets, exclus):
             ret.add(("/" + a + "/" + b).lower())
         else:
             ret.add(("/Game/" + k).lower())
-    out = {}
-    for base in dossiers_assets:
-        if not os.path.isdir(base):
-            continue
-        for pack in os.listdir(base):
-            if pack in exclus or pack in out:
+
+    def cites(chemin):
+        try:
+            with open(chemin, "rb") as f:
+                b = f.read()
+        except OSError:
+            return []
+        noms = (m.group(0).decode("ascii", "ignore").split(".")[0].lower().rstrip("/") for m in pat.finditer(b))
+        return [n for n in noms if n in ret]
+
+    out, vus = {}, set()
+    # ouvrir des milliers de petits fichiers un par un attend surtout l'antivirus : 24 s à la suite, 1,8 s à 16 (mesuré sur 2 600 fichiers)
+    with ThreadPoolExecutor(max_workers=16) as ex:
+        for base in dossiers_assets:
+            if not os.path.isdir(base):
                 continue
-            d = os.path.join(base, pack)
-            trouves = {}
-            for r, _, fs in os.walk(d):
-                for f in fs:
-                    if f.endswith((".uasset", ".umap")):
-                        try:
-                            b = open(os.path.join(r, f), "rb").read()
-                        except OSError:
-                            continue
-                        for m in pat.finditer(b):
-                            nom = m.group(0).decode("ascii", "ignore").split(".")[0].lower().rstrip("/")
-                            if nom in ret:
-                                trouves[nom] = trouves.get(nom, 0) + 1
-            if trouves:
-                out[pack] = dict(sorted(trouves.items(), key=lambda kv: -kv[1])[:30])
-                out[pack]["_total"] = len(trouves)
+            for pack in sorted(os.listdir(base)):
+                if pack in exclus or pack in vus:
+                    continue
+                vus.add(pack)
+                trouves = {}
+                for noms in ex.map(cites, [p for rel, p, _t in parcourir(os.path.join(base, pack)) if rel.endswith((".uasset", ".umap"))]):
+                    for nom in noms:
+                        trouves[nom] = trouves.get(nom, 0) + 1
+                if trouves:
+                    out[pack] = dict(sorted(trouves.items(), key=lambda kv: (-kv[1], kv[0]))[:30])
+                    out[pack]["_total"] = len(trouves)
     return out
 
 
-VERSION_ANALYSE = "0.7.2"   # change quand le contenu de analyse.json change : invalide les analyses mises de côté
+VERSION_ANALYSE = "0.7.6"   # change quand le contenu de analyse.json change : invalide les analyses mises de côté
 CLES_EMPREINTE = ("uproject", "moteur", "maps", "liste_blanche", "lua", "packs_assets", "ancien_pack", "assets_toml_reference", "nom_pack", "dossiers_pack", "plugin",
-                  "moteur_inclus", "avant_packs", "dossiers_plugins_en_plus", "prerequis")
+                  "moteur_inclus", "avant_packs", "dossiers_plugins_en_plus", "prerequis", "superposer")
 
 
 def _stat_fichier(p):
@@ -244,14 +258,25 @@ def empreinte(cfg, mnt, racines):
         aux["toml_reference"] = _stat_fichier(cfg["_toml_reference"])
     for b in cfg.get("packs_assets") or []:
         aux["assets:" + b] = _stat_fichier(b)
+        if os.path.isdir(b):                 # la date du dossier ne change pas quand l'Assets.toml d'un pack est réécrit
+            aux.update({"toml:" + b + "/" + p: _stat_fichier(b + "/" + p + "/Assets.toml") for p in sorted(os.listdir(b))})
     if cfg.get("lua") and os.path.isdir(cfg["lua"]):
         aux["lua"] = _stat_fichier(cfg["lua"])
-    import hashlib
     brut = json.dumps({"v": VERSION_ANALYSE, "cfg": cles, "racines": fich, "aux": aux}, sort_keys=True, default=str)
     return hashlib.sha256(brut.encode("utf-8")).hexdigest()
 
 
-def analyse_fraiche(dossier_travail, emp):
+def empreinte_paquets(mnt, paquets):
+    """Date et taille de TOUS les paquets de la fermeture (hors moteur) : un Blueprint modifié au milieu de la chaîne change aussi l'analyse."""
+    h = hashlib.sha256()
+    for p in sorted(paquets):
+        if not p.startswith(("/Engine/", "/Script/")):
+            src = mnt.fichier_source(p)
+            h.update(("%s %s\n" % (p, _stat_fichier(src) if src else None)).encode("utf-8"))
+    return h.hexdigest()
+
+
+def analyse_fraiche(dossier_travail, emp, mnt=None):
     """analyse.json déjà écrite pour la même empreinte ? -> dict ou None."""
     try:
         with open(dossier_travail + "/analyse_empreinte.json", encoding="utf-8") as f:
@@ -261,6 +286,10 @@ def analyse_fraiche(dossier_travail, emp):
         for n in ("analyse.json", "fermeture_paquets.json"):
             if not os.path.isfile(dossier_travail + "/" + n):
                 return None
+        if mnt is not None:
+            with open(dossier_travail + "/fermeture_paquets.json", encoding="utf-8") as f:
+                if e.get("paquets") != empreinte_paquets(mnt, json.load(f)):
+                    return None
         with open(dossier_travail + "/analyse.json", encoding="utf-8") as f:
             R = json.load(f)
         R["_reutilisee_depuis"] = e.get("heure", "")
@@ -276,6 +305,7 @@ def analyser(cfg, dossier_travail, uproject_travail, lancer_ue=True, reutiliser=
     mnt = Montages(cfg["uproject"], cfg["moteur"] or None, cfg["dossiers_plugins_en_plus"])
     packs = config.inventaire(cfg)
     alertes = list(cfg.get("_notes", []))
+    alertes += config.incoherences(cfg, mnt)[0]
     rc, al = racines_cartes(cfg, mnt)
     alertes += al
     extra = config.racines_supplementaires(cfg, mnt, packs)
@@ -291,12 +321,12 @@ def analyser(cfg, dossier_travail, uproject_travail, lancer_ue=True, reutiliser=
     classes_de = list(extra["liste_blanche"]) + [n["paquet"] for n in ((extra["lua"] or {}).get("neuves") or [])]
     emp = empreinte(cfg, mnt, list(racines)) if lancer_ue else ""
     if lancer_ue and reutiliser:
-        R0 = analyse_fraiche(dossier_travail, emp)
+        R0 = analyse_fraiche(dossier_travail, emp, mnt)
         if R0:
             # le relevé Lua et la liste blanche sont refaits (rapides, sans Unreal) : seule la fermeture d'Unreal est reprise
             for k in ("lua", "liste_blanche_lua", "liste_blanche", "racines", "cartes"):
                 R0[k] = R[k]
-            R0["alertes"] = alertes + [a for a in R0.get("alertes", []) if a not in alertes and "concaténation" not in a and not a.startswith("Lua cite")]
+            R0["alertes"] = alertes + (R0.get("fermeture") or {}).get("alertes_plugins", [])
             print("analyse : réutilisée (même config, mêmes cartes et racines, faite à %s) : Unreal n'est pas relancé ; --reanalyser pour la refaire"
                   % R0["_reutilisee_depuis"], flush=True)
             return R0
@@ -313,16 +343,16 @@ def analyser(cfg, dossier_travail, uproject_travail, lancer_ue=True, reutiliser=
             json.dump(sorted(fer["paquets"]), f)
         for a in R["fermeture"].get("alertes_plugins", []):
             alertes.append(a)
-        if cfg.get("_ancien_pack_cuit") and cfg.get("croiser", True) and retirees:
+        # superposition : rien n'est retiré du pack en ligne, donc rien à croiser
+        if cfg.get("_ancien_pack_cuit") and retirees and not cfg.get("superposer"):
             with duree.etape("analyse : croisements avec les autres packs"):
                 R["croisements"] = croisements(cfg, retirees, cfg["packs_assets"], {cfg["nom_pack"], os.path.basename(norm(cfg["ancien_pack"]).rstrip("/"))})
     R["alertes"] = alertes
     with open(dossier_travail + "/analyse.json", "w", encoding="utf-8") as f:
         json.dump(R, f, indent=1, ensure_ascii=False)
     if lancer_ue:
-        import time
         with open(dossier_travail + "/analyse_empreinte.json", "w", encoding="utf-8") as f:
-            json.dump({"empreinte": emp, "heure": time.strftime("%d/%m %H:%M"), "version": VERSION_ANALYSE}, f)
+            json.dump({"empreinte": emp, "paquets": empreinte_paquets(mnt, fer["paquets"]), "heure": time.strftime("%d/%m %H:%M"), "version": VERSION_ANALYSE}, f)
     return R
 
 
@@ -336,19 +366,31 @@ def recharger(cfg, dossier_travail, mnt):
         raise SystemExit("assembler : pas d'analyse.json dans " + dossier_travail)
     packs = config.inventaire(cfg)
     extra = config.racines_supplementaires(cfg, mnt, packs)
-    anciennes = set(R.get("liste_blanche_lua", {}))
+    try:                                # ce que la cuisson a vraiment reçu : analyse.json a pu être refait depuis par « analyser »
+        with open(dossier_travail + "/cuisson.json", encoding="utf-8") as f:
+            anciennes = set(json.load(f).get("demandees") or R.get("liste_blanche_lua", {}))
+    except (OSError, ValueError):
+        anciennes = set(R.get("liste_blanche_lua", {}))
     nouvelles = set(extra["paquets"])
     R["liste_blanche_lua"] = extra["paquets"]
     R["liste_blanche"] = extra["liste_blanche"]
     R["lua"] = None if not extra["lua"] else {k: v for k, v in extra["lua"].items() if k != "resolues"} | {
         "resolues": [{k: r[k] for k in ("pack", "cle", "paquet", "section", "brut", "chemin", "origine", "sources")} for r in extra["lua"]["resolues"]]}
-    R["alertes"] = list(cfg.get("_notes", [])) + extra["alertes"] + [a for a in R.get("alertes", []) if a.startswith(("PLUGIN", "DOSSIER"))]
+    R["alertes"] = list(cfg.get("_notes", [])) + config.incoherences(cfg, mnt)[0] + racines_cartes(cfg, mnt)[1] + extra["alertes"] + (R.get("fermeture") or {}).get("alertes_plugins", [])
+    R["cartes"] = cfg["maps"]
     # les imports des cuits repris ne sont pas signalés ici : le contrôle des imports de l'assemblage dit lesquels manquent vraiment
     nouvelles = {q for q in nouvelles if not str(extra["paquets"][q]).startswith("cuits repris")}
     if nouvelles - anciennes:
         R["alertes"].append("assembler : %d racine(s) de la liste blanche/Lua n'étaient pas dans la cuisson reprise (ex. %s) : relancer « cuire »"
                             % (len(nouvelles - anciennes), sorted(nouvelles - anciennes)[:3]))
     return R
+
+
+def trier_alertes(alertes):
+    """Les alertes qui cassent un pack d'abord, puis le Lua à vérifier à la main, puis les NOTE. L'ordre de départ est gardé dans chaque groupe."""
+    def rang(a):
+        return 3 if a.startswith("NOTE") else 2 if "concaténation" in a else 1 if a.startswith("Lua cite") else 0
+    return sorted(dict.fromkeys(alertes), key=rang)
 
 
 def resume(R):
@@ -367,6 +409,9 @@ def resume(R):
     plug = (f or {}).get("alertes_plugins", [])
     for a in plug:                       # les alertes de plugins non fournis d'abord : elles cassent le pack
         L.append("ALERTE " + a)
-    for a in [x for x in R["alertes"] if x not in plug][:15]:
-        L.append("ALERTE " + a)
+    autres = trier_alertes([x for x in R["alertes"] if x not in plug])
+    for a in autres[:15]:
+        L.append(a if a.startswith("NOTE") else "ALERTE " + a)
+    if len(autres) > 15:
+        L.append("(%d autres alertes, moins importantes : voir le rapport ou analyse.json)" % (len(autres) - 15))
     return "\n".join(L)

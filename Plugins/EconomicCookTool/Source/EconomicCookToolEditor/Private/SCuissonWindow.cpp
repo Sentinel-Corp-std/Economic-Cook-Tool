@@ -60,7 +60,11 @@ void SCuissonWindow::ChargerDerniereConfig()
 	TxtMoteurInclus->SetText(FText::FromString(Joindre(J, TEXT("moteur_inclus"), TEXT(";"))));
 	TxtCartes->SetText(FText::FromString(Joindre(J, TEXT("maps"), TEXT("\n"))));
 	const TSharedPtr<FJsonObject>* LB = nullptr;
-	if (J->TryGetObjectField(TEXT("liste_blanche"), LB)) { TxtListeBlanche->SetText(FText::FromString(Joindre(*LB, TEXT("paquets"), TEXT("\n")))); }
+	if (J->TryGetObjectField(TEXT("liste_blanche"), LB))
+	{
+		const FString Paquets = Joindre(*LB, TEXT("paquets"), TEXT("\n")), Dossiers = Joindre(*LB, TEXT("dossiers"), TEXT("\n"));
+		TxtListeBlanche->SetText(FText::FromString(Paquets + (Paquets.IsEmpty() || Dossiers.IsEmpty() ? TEXT("") : TEXT("\n")) + Dossiers));
+	}
 	J->TryGetBoolField(TEXT("plugin"), bPlugin);
 	J->TryGetBoolField(TEXT("sans_ddc_materiaux"), bSansDdcMateriaux);
 	J->TryGetBoolField(TEXT("superposer"), bSuperposer);
@@ -112,6 +116,7 @@ void SCuissonWindow::Construct(const FArguments& InArgs)
 
 	ChargerDerniereConfig();
 	Fenetre = SharedThis(this);
+	Minuterie = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateSP(this, &SCuissonWindow::LireSortie), 0.1f);
 
 	ChildSlot
 	[
@@ -140,21 +145,21 @@ void SCuissonWindow::Construct(const FArguments& InArgs)
 					[SNew(STextBlock).Text(FText::FromString(TEXT("Superposer au pack en ligne (n'envoyer que ce qui change)")))]
 				]
 				+ SVerticalBox::Slot().AutoHeight()[Ligne(TEXT("Fichiers en ligne (superposition)"), TxtEnLigne, TEXT("Manifeste md5 (sortie de md5sum sur le serveur) ou dossier du pack en ligne."))]
-				+ SVerticalBox::Slot().AutoHeight()[Ligne(TEXT("Plugins du moteur à embarquer (séparés par ;)"), TxtMoteurInclus, TEXT("Ex. Water;Landmass si la carte les utilise."))]
+				+ SVerticalBox::Slot().AutoHeight()[Ligne(TEXT("Plugins du moteur à embarquer (séparés par ;)"), TxtMoteurInclus, TEXT("Ex. Water;Landmass. Seulement si le pack est un plugin ; sinon, un pack à part."))]
 				+ SVerticalBox::Slot().AutoHeight()[Ligne(TEXT("Nom du nouveau pack"), TxtNomPack, TEXT("Écrit à côté, jamais par-dessus l'ancien."))]
 				+ SVerticalBox::Slot().AutoHeight()[Ligne(TEXT("Dossiers du pack (unreal_folders, séparés par ;)"), TxtDossiers, TEXT("Ex. MonDossier. Vide = repris de l'ancien pack."))]
 				+ SVerticalBox::Slot().AutoHeight().Padding(0, 4)
 				[
-					SNew(SCheckBox).IsChecked(ECheckBoxState::Checked).OnCheckStateChanged_Lambda([this](ECheckBoxState S) { bPlugin = (S == ECheckBoxState::Checked); })
+					SNew(SCheckBox).IsChecked_Lambda([this]() { return bPlugin ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; }).OnCheckStateChanged_Lambda([this](ECheckBoxState S) { bPlugin = (S == ECheckBoxState::Checked); })
 					[SNew(STextBlock).Text(FText::FromString(TEXT("Le contenu est un plugin (is_plugin_content)")))]
 				]
 				+ SVerticalBox::Slot().AutoHeight()
 				[
-					SNew(SCheckBox).IsChecked(ECheckBoxState::Unchecked).OnCheckStateChanged_Lambda([this](ECheckBoxState S) { bSansDdcMateriaux = (S == ECheckBoxState::Checked); })
+					SNew(SCheckBox).IsChecked_Lambda([this]() { return bSansDdcMateriaux ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; }).OnCheckStateChanged_Lambda([this](ECheckBoxState S) { bSansDdcMateriaux = (S == ECheckBoxState::Checked); })
 					[SNew(STextBlock).Text(FText::FromString(TEXT("Sans DDC des matériaux (après un renommage de masse)")))]
 				]
 				+ SVerticalBox::Slot().AutoHeight()[Ligne(TEXT("Dossier de sortie du pack"), TxtSortie, TEXT("Sur un disque avec de la place."))]
-				+ SVerticalBox::Slot().AutoHeight()[Ligne(TEXT("Dossier de travail (cuissons intermédiaires)"), TxtTravail, TEXT("À supprimer après."))]
+				+ SVerticalBox::Slot().AutoHeight()[Ligne(TEXT("Dossier de travail (cuissons intermédiaires)"), TxtTravail, TEXT("Gardé pour « assembler » ; à supprimer quand le pack est bon."))]
 				+ SVerticalBox::Slot().AutoHeight()[Ligne(TEXT("Copie légère du projet (facultatif)"), TxtCopie, TEXT("Cuit dans une copie en jonctions, le projet n'est pas touché."))]
 				+ SVerticalBox::Slot().AutoHeight().Padding(0, 10, 0, 0)
 				[
@@ -179,7 +184,9 @@ void SCuissonWindow::Construct(const FArguments& InArgs)
 
 SCuissonWindow::~SCuissonWindow()
 {
+	FTSTicker::GetCoreTicker().RemoveTicker(Minuterie);
 	if (Proc.IsValid() && FPlatformProcess::IsProcRunning(Proc)) { FPlatformProcess::TerminateProc(Proc, true); }
+	if (Proc.IsValid()) { FPlatformProcess::CloseProc(Proc); }
 	if (PipeRead || PipeWrite) { FPlatformProcess::ClosePipe(PipeRead, PipeWrite); }
 }
 
@@ -236,17 +243,27 @@ static TArray<TSharedPtr<FJsonValue>> VersJson(const TArray<FString>& L)
 	return Out;
 }
 
-FString SCuissonWindow::EcrireConfig() const
+FString SCuissonWindow::EcrireConfig(TArray<FString>& HorsFenetre) const
 {
 	auto Decouper = [](const FString& S) { TArray<FString> O; S.ParseIntoArray(O, TEXT(";")); for (FString& X : O) { X.TrimStartAndEndInline(); } O.RemoveAll([](const FString& X) { return X.IsEmpty(); }); return O; };
-	TSharedPtr<FJsonObject> J = MakeShared<FJsonObject>();
+	TSharedPtr<FJsonObject> J;
+	FString Existant;
+	if (!FFileHelper::LoadFileToString(Existant, *CheminConfig()) || !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Existant), J) || !J.IsValid()) { J = MakeShared<FJsonObject>(); }
+	static const TSet<FString> Affiches = { TEXT("uproject"), TEXT("moteur"), TEXT("maps"), TEXT("liste_blanche"), TEXT("lua"), TEXT("packs_assets"), TEXT("ancien_pack"),
+		TEXT("assets_toml_reference"), TEXT("superposer"), TEXT("en_ligne"), TEXT("sortie"), TEXT("travail"), TEXT("nom_pack"), TEXT("dossiers_pack"), TEXT("moteur_inclus"),
+		TEXT("plugin"), TEXT("sans_ddc_materiaux"), TEXT("copie_legere") };
+	for (const auto& Champ : J->Values) { const FString Nom(*Champ.Key); if (!Affiches.Contains(Nom)) { HorsFenetre.Add(Nom); } }
 	J->SetStringField(TEXT("uproject"), TxtProjet->GetText().ToString());
 	J->SetStringField(TEXT("moteur"), FPaths::ConvertRelativePathToFull(FPaths::Combine(FPaths::EngineDir(), TEXT(".."))));
 	J->SetArrayField(TEXT("maps"), VersJson(Lignes(TxtCartes)));
 	TSharedPtr<FJsonObject> LB = MakeShared<FJsonObject>();
 	LB->SetArrayField(TEXT("paquets"), VersJson(Lignes(TxtListeBlanche)));
 	LB->SetArrayField(TEXT("dossiers"), TArray<TSharedPtr<FJsonValue>>());
-	LB->SetStringField(TEXT("fichier"), TEXT(""));
+	FString FichierListe;
+	const TSharedPtr<FJsonObject>* AncienneLB = nullptr;
+	if (J->TryGetObjectField(TEXT("liste_blanche"), AncienneLB)) { (*AncienneLB)->TryGetStringField(TEXT("fichier"), FichierListe); }
+	if (!FichierListe.IsEmpty()) { HorsFenetre.Add(TEXT("liste_blanche.fichier = ") + FichierListe); }
+	LB->SetStringField(TEXT("fichier"), FichierListe);
 	J->SetObjectField(TEXT("liste_blanche"), LB);
 	J->SetStringField(TEXT("lua"), TxtLua->GetText().ToString());
 	J->SetArrayField(TEXT("packs_assets"), VersJson(Decouper(TxtPacksAssets->GetText().ToString())));
@@ -281,14 +298,22 @@ void SCuissonWindow::AjouterJournal(const FString& S)
 FReply SCuissonWindow::OnLancer(const FString& Action)
 {
 	if (Proc.IsValid() && FPlatformProcess::IsProcRunning(Proc)) { AjouterJournal(TEXT("Une commande tourne déjà.\n")); return FReply::Handled(); }
-	if (Lignes(TxtCartes).Num() == 0) { AjouterJournal(TEXT("Ajoute au moins une carte.\n")); return FReply::Handled(); }
-	const FString Cfg = EcrireConfig();
+	TArray<FString> HorsFenetre;
+	const FString Cfg = EcrireConfig(HorsFenetre);
+	const bool bListeEnFichier = HorsFenetre.ContainsByPredicate([](const FString& X) { return X.StartsWith(TEXT("liste_blanche.fichier")); });
+	if (Lignes(TxtCartes).Num() == 0 && Lignes(TxtListeBlanche).Num() == 0 && !bListeEnFichier && TxtLua->GetText().IsEmptyOrWhitespace())
+	{
+		AjouterJournal(TEXT("Ajoute au moins une carte, un asset en liste blanche ou un dossier Lua.\n"));
+		return FReply::Handled();
+	}
 	const FString Script2 = FPaths::ConvertRelativePathToFull(FPaths::Combine(RacinePlugin, TEXT("Content/Python/cuisson_map.py")));
 	const FString Args = FString::Printf(TEXT("-u \"%s\" %s --config \"%s\""), *Script2, *Action, *Cfg);
 	if (PipeRead || PipeWrite) { FPlatformProcess::ClosePipe(PipeRead, PipeWrite); PipeRead = PipeWrite = nullptr; }
 	FPlatformProcess::CreatePipe(PipeRead, PipeWrite);
 	Journal.Empty();
+	Recu.Empty();
 	AjouterJournal(FString::Printf(TEXT("> %s %s\n"), *Python(), *Args));
+	if (HorsFenetre.Num() > 0) { AjouterJournal(FString::Printf(TEXT("Réglages gardés du fichier de config, absents de la fenêtre : %s\n"), *FString::Join(HorsFenetre, TEXT(", ")))); }
 	Proc = FPlatformProcess::CreateProc(*Python(), *Args, false, true, true, nullptr, 0, nullptr, PipeWrite, nullptr);
 	if (!Proc.IsValid()) { AjouterJournal(TEXT("Impossible de lancer Python.\n")); }
 	return FReply::Handled();
@@ -300,21 +325,33 @@ FReply SCuissonWindow::OnArreter()
 	return FReply::Handled();
 }
 
-void SCuissonWindow::Tick(const FGeometry& G, const double T, const float Dt)
+void SCuissonWindow::AfficherRecu(bool bTout)
 {
-	SCompoundWidget::Tick(G, T, Dt);
-	if (PipeRead)
+	int32 Fin = bTout ? Recu.Num() : Recu.FindLast(uint8('\n')) + 1;
+	if (Fin <= 0) { return; }
+	const FUTF8ToTCHAR Texte(reinterpret_cast<const ANSICHAR*>(Recu.GetData()), Fin);
+	AjouterJournal(FString(Texte.Length(), Texte.Get()).Replace(TEXT("\r\n"), TEXT("\n")));
+	Recu.RemoveAt(0, Fin);
+}
+
+bool SCuissonWindow::LireSortie(float)
+{
+	if (!PipeRead || !Proc.IsValid()) { return true; }
+	// l'état est relevé AVANT de lire : les dernières lignes écrites juste avant la fin ne sont pas perdues
+	const bool bFini = !FPlatformProcess::IsProcRunning(Proc);
+	TArray<uint8> Bloc;
+	while (FPlatformProcess::ReadPipeToArray(PipeRead, Bloc) && Bloc.Num() > 0) { Recu.Append(Bloc); }
+	AfficherRecu(bFini);
+	if (bFini)
 	{
-		const FString S = FPlatformProcess::ReadPipe(PipeRead);
-		if (!S.IsEmpty()) { AjouterJournal(S); }
-		if (Proc.IsValid() && !FPlatformProcess::IsProcRunning(Proc))
-		{
-			int32 Code = 0; FPlatformProcess::GetProcReturnCode(Proc, &Code);
-			AjouterJournal(FString::Printf(TEXT("\n[terminé, code %d]\n"), Code));
-			SauverJournal();
-			Proc.Reset();
-		}
+		int32 Code = 0;
+		FPlatformProcess::GetProcReturnCode(Proc, &Code);
+		AjouterJournal(FString::Printf(TEXT("\n[terminé, code %d]\n"), Code));
+		SauverJournal();
+		FPlatformProcess::CloseProc(Proc);
+		Proc.Reset();
 	}
+	return true;
 }
 
 #undef LOCTEXT_NAMESPACE

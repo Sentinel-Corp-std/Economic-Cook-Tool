@@ -2,19 +2,12 @@
 import json
 import os
 
-from . import duree, enligne
-from .chemins import lire_taille_cuite, norm, octets_lisibles
+from . import analyse as analyse_mod, duree, enligne
+from .chemins import norm, octets_lisibles, parcourir
 
 
 def _taille_dossier(d):
-    t = 0
-    for r, _, fs in os.walk(d):
-        for f in fs:
-            try:
-                t += os.path.getsize(os.path.join(r, f))
-            except OSError:
-                pass
-    return t
+    return sum(t for _rel, _p, t in parcourir(d))
 
 
 def ecrire(cfg, analyse, cuisson, assemblage, duree_s, sortie):
@@ -23,7 +16,8 @@ def ecrire(cfg, analyse, cuisson, assemblage, duree_s, sortie):
     R = {"nom_pack": cfg["nom_pack"], "cartes": cfg["maps"], "duree_secondes": round(duree_s),
          "pack": assemblage["pack"], "pack_octets": assemblage["pack_octets"], "pack_fichiers": assemblage["pack_fichiers"]}
     avant = {}
-    for p in ([cfg["ancien_pack"]] if cfg["ancien_pack"] else []) + list(cfg.get("avant_packs", [])):
+    # un « ancien pack » réduit à son Assets.toml (référence de clés) ne pèse rien : il donnait un gain négatif absurde
+    for p in ([cfg["ancien_pack"]] if cfg["ancien_pack"] and cfg.get("_ancien_pack_cuit") else []) + list(cfg.get("avant_packs", [])):
         if p and os.path.isdir(p):
             avant[os.path.basename(norm(p).rstrip("/"))] = _taille_dossier(p)
     R["avant"] = avant
@@ -52,22 +46,33 @@ def ecrire(cfg, analyse, cuisson, assemblage, duree_s, sortie):
         R["superposition"]["n_a_envoyer"] = len(assemblage["superposition"]["a_envoyer"])
     if cuisson.get("manquantes"):
         R["alertes"].append("%d racine(s) de la liste blanche/Lua demandée(s) mais NON cuites : %s" % (len(cuisson["manquantes"]), cuisson["manquantes"][:5]))
+    if cuisson.get("cartes_manquantes"):
+        R["alertes"].append("CARTE(S) NON CUITES alors qu'elles sont demandées : %s" % ", ".join(cuisson["cartes_manquantes"]))
     R["cuisson_erreurs_total"] = sum(l["n_erreurs"] for l in cuisson["lots"])
+    if R["cuisson_erreurs_total"]:
+        ex = [e for l in cuisson["lots"] for e in l.get("erreurs", [])]
+        R["alertes"].append("ERREURS DU COOKER : %d ligne(s) au journal (la cuisson est allée au bout), ex. %s" % (
+            R["cuisson_erreurs_total"], " | ".join(e.strip()[:200] for e in ex[:2]) or "voir cuisson_lot*.log"))
+    R["alertes"] = analyse_mod.trier_alertes(R["alertes"])
     R["durees"] = duree.toutes()
     R["pack_precedent"] = assemblage.get("pack_precedent")
     R["liens_durs"] = {"liens": assemblage.get("liens_durs"), "copies": assemblage.get("copies")}
     R["plugins_non_fournis"] = f.get("plugins_non_fournis", {})
     base = norm(os.path.abspath(sortie)) + "/rapport_" + cfg["nom_pack"]
-    json.dump(R, open(base + ".json", "w", encoding="utf-8"), indent=1, ensure_ascii=False)
+    with open(base + ".json", "w", encoding="utf-8") as fj:
+        json.dump(R, fj, indent=1, ensure_ascii=False)
 
     L = ["# Rapport de cuisson ciblée : %s" % cfg["nom_pack"], "",
-         "Cartes : " + ", ".join(cfg["maps"]), "Durée : %d min" % (duree_s // 60), ""]
+         "Cartes : " + ", ".join(cfg["maps"]), "Durée : %s" % duree.lisible(duree_s), ""]
     L.append("## Tailles")
     for k, v in avant.items():
         L.append("- avant, %s : %s" % (k, octets_lisibles(v)))
-    L.append("- avant, total : %s" % octets_lisibles(R["avant_total_octets"]))
+    if len(avant) > 1:
+        L.append("- avant, total : %s" % octets_lisibles(R["avant_total_octets"]))
     L.append("- **après (pack %s) : %s, %d fichiers**" % (cfg["nom_pack"], octets_lisibles(R["pack_octets"]), R["pack_fichiers"]))
-    if R["avant_total_octets"]:
+    if R["superposition"]:
+        L.append("- pack de superposition : il s'ajoute à celui en ligne, sa taille ne se compare pas à « avant »")
+    elif R["avant_total_octets"]:
         L.append("- gain : %s (%.0f %%)" % (octets_lisibles(R["avant_total_octets"] - R["pack_octets"]), 100.0 * (1 - R["pack_octets"] / R["avant_total_octets"])))
     if f.get("taille_source"):
         L.append("- estimation de l'analyse (taille source) : %s ; cuit attendu ≈ %s à %s (1,05 à 1,45 ×) ; réel : %s" % (
@@ -97,6 +102,8 @@ def ecrire(cfg, analyse, cuisson, assemblage, duree_s, sortie):
             L.append("- clé neuve citée par le Lua : `%s` -> %s (%s)" % (n["cle"], n["paquet"], ", ".join(n["sources"][:2])))
         for c in R["lua"].get("concat", [])[:40]:
             L.append("- NON résolue : %s:%d `%s` [%s]" % tuple(c))
+        for c in R["lua"].get("sans_source", []):
+            L.append("- SANS SOURCE (ni projet, ni en ligne) : `%s` -> %s (%s)" % (c["cle"], c["paquet"], ", ".join(c.get("sources", [])[:2])))
     L.append("")
     L.extend(lignes_cles(R["cles"]))
     L.append("")
@@ -127,9 +134,12 @@ def ecrire(cfg, analyse, cuisson, assemblage, duree_s, sortie):
     L.append("## Cuisson : %s ; erreurs au journal : %d" % (R["cuisson"], R["cuisson_erreurs_total"]))
     L.append("")
     L.append("## Alertes (%d)" % len(R["alertes"]))
-    for a in R["alertes"][:80]:
+    for a in R["alertes"][:200]:
         L.append("- " + a)
-    open(base + ".md", "w", encoding="utf-8").write("\n".join(L) + "\n")
+    if len(R["alertes"]) > 200:
+        L.append("- … et %d autres, moins importantes : voir %s.json" % (len(R["alertes"]) - 200, os.path.basename(base)))
+    with open(base + ".md", "w", encoding="utf-8") as fm:
+        fm.write("\n".join(L) + "\n")
     return R, base
 
 
